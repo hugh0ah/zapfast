@@ -4421,6 +4421,45 @@ impl Worker {
         pool
     }
 
+    /// Every own message's secret in the whole archive, newest first.
+    /// The core's sweep gets this wider pool: a bot may anchor its
+    /// replies to a parent filed under another chat form than the one
+    /// the lookup named (a split chat, a group invocation), and the
+    /// GCM tag decides which secret is right.
+    fn all_secret_pool(&self) -> Vec<[u8; 32]> {
+        const POOL_CAP: usize = 1000;
+        // Rank by timestamp first, decode only the newest window: the
+        // archive can hold own messages by the thousand.
+        let mut ranked: Vec<(i64, String, String)> = Vec::new();
+        if let Ok(chats) = self.archive.chats() {
+            for chat in chats {
+                if let Ok(own) = self.archive.own_message_ids(&chat.id, 5000) {
+                    ranked.extend(
+                        own.into_iter()
+                            .map(|(id, timestamp)| (timestamp, chat.id.clone(), id)),
+                    );
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.truncate(POOL_CAP * 2);
+        let mut secrets: Vec<[u8; 32]> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, chat, id) in ranked {
+            if secrets.len() >= POOL_CAP {
+                break;
+            }
+            if let Ok(Some(raw)) = self.archive.raw(&chat, &id)
+                && let Some(secret) = message_secret_from_raw(&raw)
+                    .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+                && seen.insert(secret)
+            {
+                secrets.push(secret);
+            }
+        }
+        secrets
+    }
+
     fn answer_secret_request(&mut self, request: SecretRequest) {
         use std::hash::{Hash, Hasher};
 
@@ -4463,17 +4502,16 @@ impl Worker {
         let (candidates, bot_chats) = self.secret_candidate_chats(&request.chat);
 
         // The core's fallback sweep wants the whole pool, not the one
-        // best guess: hand it every own-message secret of the bot chats,
+        // best guess: hand it every own-message secret in the archive,
         // newest first, and let the GCM tag pick.
         if request.candidates {
-            let pool = self.bot_secret_pool(&candidates);
+            let secrets = self.all_secret_pool();
             log::info!(
                 "secret candidates: chat_server={} bot_chats={} n={}",
                 server_of(&request.chat),
                 bot_chats,
-                pool.secrets.len()
+                secrets.len()
             );
-            let secrets = pool.secrets.into_iter().map(|(secret, _)| secret).collect();
             let _ = request.reply.send(SecretAnswer::Many(secrets));
             return;
         }

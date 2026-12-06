@@ -100,17 +100,32 @@ fn msmsg_sweep_summary(message: &str) -> Option<Cow<'static, str>> {
             "none",
         ],
     )?;
-    let (bot_form, _) = form_after(
+    let (bot_form, rest) = form_after(
         rest,
         " bot_form=",
         &["sender", "chat", "bot_alt", "bot_lid", "bot_pn", "none"],
     )?;
+    // The second stage names the HKDF info order and AAD layout that
+    // opened, as indices into its permutation tables.
+    let layout = rest.strip_prefix(" order=").and_then(|rest| {
+        let (order, rest) = leading_number(rest)?;
+        let (aad, _) = leading_number(rest.strip_prefix(" aad=")?)?;
+        Some((order, aad))
+    });
     Some(if opened {
-        format!(
-            "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
-             opened at rank {rank} (sender={sender_form}, msg_id={msg_id_form}, bot={bot_form})"
-        )
-        .into()
+        match layout {
+            Some((order, aad)) => format!(
+                "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
+                 opened at rank {rank} (sender={sender_form}, msg_id={msg_id_form}, bot={bot_form}, \
+                 order={order}, aad={aad})"
+            )
+            .into(),
+            None => format!(
+                "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
+                 opened at rank {rank} (sender={sender_form}, msg_id={msg_id_form}, bot={bot_form})"
+            )
+            .into(),
+        }
     } else {
         format!(
             "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), nothing opened"
@@ -836,6 +851,14 @@ mod tests {
             ),
             "bot reply secret sweep: 201 candidate(s), 40 attempt(s), opened at rank 1 \
              (sender=own_pn, msg_id=reply_lower, bot=bot_alt)"
+        );
+        assert_eq!(
+            protocol_summary(
+                "[msg:3EB0ABCDEF] msmsg sweep: candidates=206 attempts=9000 opened=true rank=3 \
+                 sender_form=primary msg_id_form=reply bot_form=bot_lid order=4 aad=2"
+            ),
+            "bot reply secret sweep: 206 candidate(s), 9000 attempt(s), opened at rank 3 \
+             (sender=primary, msg_id=reply, bot=bot_lid, order=4, aad=2)"
         );
         assert_eq!(
             protocol_summary(
