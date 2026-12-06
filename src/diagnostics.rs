@@ -73,9 +73,26 @@ fn msmsg_sweep_summary(message: &str) -> Option<Cow<'static, str>> {
         _ => return None,
     };
     let (rank, rest) = leading_number(rest.strip_prefix(" rank=")?)?;
-    let (sender_form, rest) = form_after(rest, " sender_form=", &["primary", "alternate", "none"])?;
-    let (msg_id_form, rest) = form_after(rest, " msg_id_form=", &["reply", "edit", "target", "none"])?;
-    let (bot_form, _) = form_after(rest, " bot_form=", &["sender", "chat", "none"])?;
+    let (sender_form, rest) = form_after(
+        rest,
+        " sender_form=",
+        &["primary", "alternate", "own_pn", "own_lid", "none"],
+    )?;
+    // Longer names first: "reply" is a prefix of "reply_lower".
+    let (msg_id_form, rest) = form_after(
+        rest,
+        " msg_id_form=",
+        &[
+            "reply_lower",
+            "edit_lower",
+            "target_lower",
+            "reply",
+            "edit",
+            "target",
+            "none",
+        ],
+    )?;
+    let (bot_form, _) = form_after(rest, " bot_form=", &["sender", "chat", "bot_alt", "none"])?;
     Some(if opened {
         format!(
             "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
@@ -799,6 +816,14 @@ mod tests {
             ),
             "bot reply secret sweep: 187 candidate(s), 23 attempt(s), opened at rank 5 \
              (sender=alternate, msg_id=target, bot=chat)"
+        );
+        assert_eq!(
+            protocol_summary(
+                "[msg:3EB0ABCDEF] msmsg sweep: candidates=201 attempts=40 opened=true rank=1 \
+                 sender_form=own_pn msg_id_form=reply_lower bot_form=bot_alt"
+            ),
+            "bot reply secret sweep: 201 candidate(s), 40 attempt(s), opened at rank 1 \
+             (sender=own_pn, msg_id=reply_lower, bot=bot_alt)"
         );
         assert_eq!(
             protocol_summary(
