@@ -2147,6 +2147,44 @@ mod probe {
     /// `ZAPFAST_MP4_PROBE=some.mp4 cargo test --all-features probe -- --ignored --nocapture`.
     #[test]
     #[ignore = "needs a file to look at"]
+    fn probes_the_webp_header_and_image_crate() {
+        let Some(path) = std::env::var_os("ZAPFAST_WEBP_PROBE") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("the file");
+        let head = &bytes[..bytes.len().min(64)];
+        eprintln!("webp_moves(head64) = {}", webp_moves(head));
+        eprintln!("first 32 bytes: {:02x?}", &bytes[..32.min(bytes.len())]);
+        let via_image = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.decode().map_err(|e| e.to_string()));
+        match via_image {
+            Ok(img) => eprintln!("image crate decoded {}x{}", img.width(), img.height()),
+            Err(e) => eprintln!("image crate failed: {e}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a file to look at"]
+    fn decodes_the_webp_named_by_the_environment() {
+        let Some(path) = std::env::var_os("ZAPFAST_WEBP_PROBE") else {
+            return;
+        };
+        let started = Instant::now();
+        let decoded = decode_webp(Path::new(&path), MAX_FRAMES).expect("decodes as webp");
+        eprintln!(
+            "{} frames of {:?}, first delay {:?}, in {:?}",
+            decoded.frames.len(),
+            decoded.frames[0].0.size,
+            decoded.frames[0].1,
+            started.elapsed()
+        );
+        assert!(!decoded.frames.is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a file to look at"]
     fn decodes_the_file_named_by_the_environment() {
         let Some(path) = std::env::var_os("ZAPFAST_MP4_PROBE") else {
             return;
