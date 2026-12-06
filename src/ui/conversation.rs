@@ -8760,7 +8760,7 @@ fn content(
                 return None;
             }
             if let Some(image) = &card.image {
-                picture(ui, view, message, image, width, None, actions);
+                picture(ui, view, message, image, width, None, None, actions);
                 ui.add_space(4.0);
                 if card.body.is_empty() {
                     return None;
@@ -8795,7 +8795,7 @@ fn content(
             media,
             motion,
         } => {
-            let drawn = picture(ui, view, message, media, width, None, actions);
+            let drawn = picture(ui, view, message, media, width, None, None, actions);
             if let Some(motion) = motion {
                 motion_clip(ui, view, message, motion, drawn, actions);
             }
@@ -8831,7 +8831,20 @@ fn content(
             animated,
             audio,
         } => {
-            let drawn = picture(ui, view, message, media, width, Some(*animated), actions);
+            // While the sticker's sound plays (or sits paused), the
+            // picture follows the sound's position so the two stay in
+            // step; idle, it goes back to animating on hover.
+            let drive = audio.as_ref().and_then(|_| {
+                let status = view.player.status(&message.id);
+                matches!(
+                    status.state,
+                    crate::audio::State::Playing
+                        | crate::audio::State::Paused
+                        | crate::audio::State::Loading
+                )
+                .then_some(status.position)
+            });
+            let drawn = picture(ui, view, message, media, width, Some(*animated), drive, actions);
             if let Some(audio) = audio {
                 sticker_audio_badge(ui, view, message, audio, drawn, actions);
             }
@@ -10839,6 +10852,10 @@ fn picture(
     media: &Media,
     width: f32,
     sticker: Option<bool>,
+    // Position of the sound driving an audio sticker's picture, when
+    // one is playing or paused; the picture follows it instead of its
+    // own clock.
+    drive: Option<std::time::Duration>,
     actions: &mut Vec<Action>,
 ) -> Rect {
     let palette = view.palette;
@@ -10859,7 +10876,11 @@ fn picture(
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
-                match animation::frame(ui, path, rect, view.animate && response.hovered()) {
+                let frame = match drive {
+                    Some(position) => animation::frame_at(ui, path, rect, position),
+                    None => animation::frame(ui, path, rect, view.animate && response.hovered()),
+                };
+                match frame {
                     animation::Frame::Ready(texture) => {
                         ui.painter().image(
                             texture.id(),

@@ -1805,6 +1805,50 @@ impl Archive {
         Ok(messages)
     }
 
+    /// Ids and timestamps of our own messages in a chat, newest first,
+    /// without loading their contents. The bot-secret fallback walks
+    /// these to find candidate parent secrets.
+    pub fn own_message_ids(&self, chat: &str, limit: usize) -> Result<Vec<(String, i64)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, timestamp FROM messages
+             WHERE chat = ?1 AND from_me = 1
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![chat, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// The message that carried this exact sticker file with a sound,
+    /// and the sound's downloaded path when it has one. Lets a re-send
+    /// of the sticker carry its sound along.
+    pub fn sticker_audio_source(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(String, String, Option<PathBuf>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, json_extract(content, '$.audio.path') FROM messages
+             WHERE json_extract(content, '$.kind') = 'sticker'
+               AND json_extract(content, '$.media.path') = ?1
+               AND json_extract(content, '$.audio') IS NOT NULL
+             ORDER BY timestamp DESC LIMIT 1",
+        )?;
+        let row = statement.query_row(params![path.to_string_lossy()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            ))
+        });
+        match row {
+            Ok(found) => Ok(Some(found)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Searches one chat, optionally inside a Unix-second range (`from`
     /// inclusive, `until` exclusive). Same fields as the global search.
     ///

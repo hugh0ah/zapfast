@@ -143,7 +143,15 @@ pub fn frame_with_cache(
     animate: bool,
     scope: egui::Id,
 ) -> Frame {
-    frame_inner(ui, path, rect, animate, scope)
+    frame_inner(ui, path, rect, animate, None, scope)
+}
+
+/// Returns the frame at an externally driven position, for media whose
+/// clock lives elsewhere (an audio sticker's sound): the picture follows
+/// the sound's position instead of its own start time, so the two stay
+/// in step through pauses and restarts.
+pub fn frame_at(ui: &egui::Ui, path: &Path, rect: egui::Rect, position: Duration) -> Frame {
+    frame_inner(ui, path, rect, true, Some(position), egui::Id::unique("default"))
 }
 
 fn frame_inner(
@@ -151,6 +159,7 @@ fn frame_inner(
     path: &Path,
     rect: egui::Rect,
     animate: bool,
+    drive: Option<Duration>,
     scope: egui::Id,
 ) -> Frame {
     // ScrollArea still lays out clipped rows. They must neither start decoders
@@ -284,7 +293,16 @@ fn frame_inner(
                 playing.started = now;
                 playing.animating = true;
             }
-            let elapsed = now.duration_since(playing.started);
+            let elapsed = match drive {
+                // The external clock owns the position; keep `started`
+                // aligned with it so free-running resumes in phase when
+                // the drive ends.
+                Some(position) => {
+                    playing.started = now.checked_sub(position).unwrap_or(now);
+                    position
+                }
+                None => now.duration_since(playing.started),
+            };
             let mut position =
                 Duration::from_nanos((elapsed.as_nanos() % playing.total.as_nanos()) as u64);
             let mut chosen = 0;

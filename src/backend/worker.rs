@@ -79,6 +79,7 @@ use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
     GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, Quoted, Reaction,
+    StickerAudio,
 };
 use crate::paths::AccountDirs;
 use crate::privacy::{self, PrivacyChoice, PrivacyKind};
@@ -1733,6 +1734,12 @@ struct SecretDiag {
     seen_target_ids: HashSet<u64>,
     last_target_id: Option<u64>,
     fallback_attempts: HashMap<u64, usize>,
+    /// Fingerprint (hash of timestamp + id) of the newest own message in
+    /// the bot chats at the last fallback ask. When it changes, a new own
+    /// message has been sent since, so the fallback cycle restarts: the
+    /// first ask after a send must offer that send's secret, not whatever
+    /// rank the replay traffic had walked the counter to.
+    last_newest_own: Option<u64>,
 }
 
 /// Hands the core the parent secret from ZapFast's own message store when
@@ -4237,19 +4244,24 @@ impl Worker {
         }
         // Last resort: the parent id the bot echoes may match nothing this
         // device filed (the phone's bot-chat sends are not mirrored under
-        // the id the bot answers to). A live bot reply answers a recent
-        // own message in that chat, so the candidates are the newest own
-        // messages' secrets there. The core asks once per delivery and
-        // the server replays nacked stanzas, so successive asks for the
-        // same target id walk the candidates newest-first: the first ask
-        // offers the newest own secret (the parent of a live reply),
-        // later asks offer older ones (a reply to an earlier message).
-        // A wrong guess only fails the same decrypt an absent secret
-        // would, so this cannot lose a message the exact lookup would
-        // have opened.
+        // the id the bot answers to; one bot echoes a constant id that no
+        // filed message carries). A live bot reply answers a recent own
+        // message in that chat, so the candidates are the own messages'
+        // secrets there, newest first. The core asks once per delivery
+        // and the server replays nacked stanzas, so successive asks for
+        // the same target id walk the candidates: the first ask offers
+        // the newest own secret (the parent of a live reply), later asks
+        // offer older ones (a reply anchored to an earlier message). The
+        // walk restarts whenever the newest own message changes: replay
+        // traffic alone must not spend the early ranks, or a live reply
+        // arriving after a burst of replays would be offered some older
+        // secret and never the one its parent just minted. A wrong guess
+        // only fails the same decrypt an absent secret would, so this
+        // cannot lose a message the exact lookup would have opened.
         let mut fallback = false;
         let mut fb_rank = 0usize;
         let mut fb_candidates = 0usize;
+        let mut fb_reset = false;
         let mut fb_fields: Vec<&'static str> = Vec::new();
         // Case classes of the ids this device filed its own bot-chat
         // messages under, beside the echoed target's class above: a bot
@@ -4257,28 +4269,43 @@ impl Worker {
         let (mut filed_upper, mut filed_lower, mut filed_mixed, mut filed_nonhex) =
             (0usize, 0usize, 0usize, 0usize);
         if secret.is_none() {
-            // `messages` returns ascending order, so walk it in reverse
-            // for newest-first. (Walking it forwards offered the OLDEST
-            // of the last twenty — never a live reply's parent.) The
-            // window is wide because a nacked stanza can be replayed
-            // long after its parent scrolled past the recent few.
+            // The window covers every own message in the bot chats
+            // (capped so a huge chat cannot make one ask decode
+            // unbounded raws): a bot may anchor every reply to one old
+            // message, and the cycle only reaches it if the pool holds
+            // it. Ids come newest-first from the archive.
+            const POOL_CAP: usize = 1000;
             let mut pool: Vec<([u8; 32], Vec<&'static str>)> = Vec::new();
+            // Newest own message across the candidate chats, as
+            // (timestamp, id hash); the first id per chat is that chat's
+            // newest, since the list is newest-first.
+            let mut newest_own: Option<(i64, u64)> = None;
             for chat in &candidates {
-                if let Ok(recent) = self.archive.messages(chat, None, 100) {
-                    for message in recent.iter().rev().filter(|message| message.from_me) {
-                        let filed = &message.id;
-                        if !filed.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Ok(own) = self.archive.own_message_ids(chat, 5000) {
+                    for (index, (id, timestamp)) in own.iter().enumerate() {
+                        if index == 0 {
+                            let mut hasher =
+                                std::collections::hash_map::DefaultHasher::new();
+                            timestamp.hash(&mut hasher);
+                            id.hash(&mut hasher);
+                            let fingerprint = (*timestamp, hasher.finish());
+                            if newest_own.is_none_or(|current| fingerprint.0 > current.0) {
+                                newest_own = Some(fingerprint);
+                            }
+                        }
+                        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
                             filed_nonhex += 1;
-                        } else if filed.chars().any(|c| c.is_ascii_uppercase())
-                            && filed.chars().any(|c| c.is_ascii_lowercase())
+                        } else if id.chars().any(|c| c.is_ascii_uppercase())
+                            && id.chars().any(|c| c.is_ascii_lowercase())
                         {
                             filed_mixed += 1;
-                        } else if filed.chars().any(|c| c.is_ascii_uppercase()) {
+                        } else if id.chars().any(|c| c.is_ascii_uppercase()) {
                             filed_upper += 1;
                         } else {
                             filed_lower += 1;
                         }
-                        if let Ok(Some(raw)) = self.archive.raw(chat, &message.id)
+                        if pool.len() < POOL_CAP
+                            && let Ok(Some(raw)) = self.archive.raw(chat, id)
                             && let Some(found) = message_secret_from_raw(&raw)
                                 .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
                         {
@@ -4290,6 +4317,16 @@ impl Worker {
                     }
                 }
             }
+            // A new own message since the last ask restarts the walk, so
+            // the first ask after a send offers that send's secret.
+            let newest_fingerprint = newest_own.map(|(_, fingerprint)| fingerprint);
+            if self.secret_diag.last_newest_own.is_some()
+                && self.secret_diag.last_newest_own != newest_fingerprint
+            {
+                self.secret_diag.fallback_attempts.clear();
+                fb_reset = true;
+            }
+            self.secret_diag.last_newest_own = newest_fingerprint;
             fb_candidates = pool.len();
             if !pool.is_empty() {
                 if self.secret_diag.fallback_attempts.len() > 256 {
@@ -4311,7 +4348,7 @@ impl Worker {
             }
         }
         log::info!(
-            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_fields={:?} filed_cases=upper:{},lower:{},mixed:{},nonhex:{} found={}",
+            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_reset={} fb_fields={:?} filed_cases=upper:{},lower:{},mixed:{},nonhex:{} found={}",
             server_of(&request.chat),
             server_of(&request.sender),
             bot_chats,
@@ -4326,6 +4363,7 @@ impl Worker {
             fallback,
             fb_rank,
             fb_candidates,
+            fb_reset,
             fb_fields,
             filed_upper,
             filed_lower,
@@ -6823,6 +6861,16 @@ impl Worker {
         self.archive_list_message(list, row, None, push_name.as_deref(), false);
         if from_me {
             self.settle_early_receipts(&chat, &id);
+        }
+        if unavailable == wa_events::UnavailableType::ViewOnce
+            && !self.pending_older.contains_key(&chat)
+        {
+            // The fanout carried no keys, but the phone's history holds
+            // the full message; ask for the recent batch so it can
+            // replace this placeholder. The PDO resend asks for the
+            // message itself; this is the fallback for phones that
+            // answer history but not the resend.
+            self.request_history(chat, String::new(), false, crate::util::now(), false, true);
         }
     }
 
@@ -13265,6 +13313,18 @@ impl Worker {
             self.refuse(chat, quoting, Unsent::Sticker, Refusal::Offline);
             return;
         };
+        // A sticker that arrived with a sound keeps it when re-sent:
+        // find the message that carried this file and, when its sound
+        // is not downloaded yet, its keys so the task can fetch it.
+        let audio_source = self.archive.sticker_audio_source(&path).ok().flatten();
+        let audio_keys = audio_source.as_ref().and_then(|(src_chat, src_id, _)| {
+            self.archive
+                .raw(src_chat, src_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+                .and_then(|message| sticker_audio_of(message.get_base_message()).cloned())
+        });
         let commands = self.commands.clone();
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
@@ -13275,7 +13335,14 @@ impl Worker {
                 let bytes = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let prepared = prepare_sticker(&client, bytes).await?;
+                let audio = sticker_sound_bytes(
+                    &client,
+                    &dir,
+                    audio_source.as_ref(),
+                    audio_keys.as_ref(),
+                )
+                .await;
+                let prepared = prepare_sticker(&client, bytes, audio).await?;
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
             .await;
@@ -15335,7 +15402,50 @@ async fn prepare_document(
 }
 
 /// Uploads a WebP sticker and builds its message without a library builder.
-async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
+/// The sound bytes for a sticker being re-sent, from its source
+/// message: read from disk when downloaded, fetched with its keys
+/// when not. `None` sends the sticker silent rather than not at all.
+async fn sticker_sound_bytes(
+    client: &Client,
+    dir: &Path,
+    source: Option<&(String, String, Option<PathBuf>)>,
+    keys: Option<&wa::message::AudioMessage>,
+) -> Option<(Vec<u8>, String)> {
+    let (src_chat, src_id, audio_path) = source?;
+    let mime = keys
+        .and_then(|keys| keys.mimetype.clone())
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or_else(|| "audio/ogg".to_owned());
+    let path = match audio_path {
+        Some(path) => path.clone(),
+        None => {
+            let keys = keys?;
+            if attachment_is_too_large(keys.file_length) {
+                return None;
+            }
+            let path = media_path(dir, src_chat, &format!("{src_id}-sticker-audio"), &mime, None);
+            with_attachment_deadline(
+                attachment_deadline(keys.file_length),
+                download_attachment(client, keys, dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
+            )
+            .await
+            .inspect_err(|error| {
+                log::warn!("sticker sound fetch failed, sending silent: {error}");
+            })
+            .ok()?
+        }
+    };
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    Some((bytes, mime))
+}
+
+async fn prepare_sticker(
+    client: &Client,
+    bytes: Vec<u8>,
+    // The sticker's sound as (bytes, mime), when it has one: it goes
+    // out in the `audio_sticker_message` wrapper, as phones send it.
+    audio: Option<(Vec<u8>, String)>,
+) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
         move || {
@@ -15352,23 +15462,48 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
         .upload(bytes.clone(), MediaType::Sticker, UploadOptions::default())
         .await
         .map_err(|error| error.to_string())?;
-    let message = {
+    let mut sticker = {
+        let mut proto = wa::message::StickerMessage::default();
+        proto.url = Some(upload.url);
+        proto.direct_path = Some(upload.direct_path);
+        proto.media_key = Some(upload.media_key.to_vec());
+        proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        proto.file_sha256 = Some(upload.file_sha256.to_vec());
+        proto.file_length = Some(upload.file_length);
+        proto.mimetype = Some("image/webp".to_owned());
+        proto.media_key_timestamp = Some(upload.media_key_timestamp);
+        proto.is_animated = Some(animated);
+        proto.width = Some(width);
+        proto.height = Some(height);
+        proto
+    };
+    if let Some((audio_bytes, audio_mime)) = audio {
+        let audio_upload = client
+            .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let sound_message = audio_message(
+            audio_upload,
+            AudioOptions::default().with_mimetype(audio_mime),
+        );
+        if let Some(audio_proto) = sound_message.audio_message.as_option().cloned() {
+            sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+                Box::new(audio_proto),
+            ));
+        }
+    }
+    let has_audio = sticker.audio.is_some();
+    let message = if has_audio {
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
         let mut proto = wa::Message::default();
-        proto.sticker_message = MessageField::some({
-            let mut proto = wa::message::StickerMessage::default();
-            proto.url = Some(upload.url);
-            proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_length = Some(upload.file_length);
-            proto.mimetype = Some("image/webp".to_owned());
-            proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.is_animated = Some(animated);
-            proto.width = Some(width);
-            proto.height = Some(height);
-            proto
-        });
+        proto.audio_sticker_message = MessageField::some(wrapper);
+        proto
+    } else {
+        let mut proto = wa::Message::default();
+        proto.sticker_message = MessageField::some(sticker);
         proto
     };
     Ok(Prepared {
@@ -15381,7 +15516,9 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
-            audio: None,
+            // The sound's keys ride in the archived raw; its file is
+            // fetched on the first tap, like a received sticker's.
+            audio: has_audio.then(StickerAudio::default),
         },
         thumbnail: None,
         bytes,
