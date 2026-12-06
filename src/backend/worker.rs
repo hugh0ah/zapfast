@@ -1736,6 +1736,15 @@ enum SecretAnswer {
     Many(Vec<[u8; 32]>),
 }
 
+/// A stable hash of a chat id for log correlation: lets an ask and the
+/// batch that answers it be matched without naming the chat.
+fn chat_hash(chat: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    chat.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The own-message secrets of the bot chats, newest first, with the
 /// structural facts the resolver log carries beside them: the newest own
 /// message's fingerprint (so the fallback walk can restart when a send
@@ -3439,7 +3448,7 @@ impl Worker {
         const SWEEP_AGE_SECS: i64 = 30 * 86_400;
         // A burst of history asks on connect is what the phone's rate
         // limit punishes; the newest chats first, the rest next time.
-        const SWEEP_CHATS: usize = 8;
+        const SWEEP_CHATS: usize = 32;
         let placeholders = match self.archive.view_once_placeholders() {
             Ok(placeholders) => placeholders,
             Err(error) => {
@@ -3471,11 +3480,14 @@ impl Worker {
             if self.request_history(chat.clone(), anchor_id, anchor_from_me, anchor_ts, false, true)
             {
                 asks += 1;
+                // The hash lets the batch lines below be matched to this
+                // ask without naming the chat.
+                log::info!("view-once ask: chat={:x}", chat_hash(chat));
             }
         }
         if !per_chat.is_empty() {
             log::info!(
-                "view-once sweep: placeholders={} chats={} asks={}",
+                "view-once sweep: placeholders={} chats_total={} asks={}",
                 placeholders.len(),
                 per_chat.len(),
                 asks
@@ -7838,7 +7850,8 @@ impl Worker {
             }
             if !metadata && self.pending_older.contains_key(&id) {
                 log::info!(
-                    "history reload: archived added={added}, repeated={repeated}, removed={removed}, failed={failed}"
+                    "history reload: archived added={added}, repeated={repeated}, removed={removed}, failed={failed} chat={:x}",
+                    chat_hash(&id)
                 );
             }
             if sealed > 0 {
@@ -7846,7 +7859,8 @@ impl Worker {
             }
             if view_once_filled > 0 || view_once_still_masked > 0 {
                 log::info!(
-                    "view-once history: filled={view_once_filled} still_masked={view_once_still_masked}"
+                    "view-once history: filled={view_once_filled} still_masked={view_once_still_masked} chat={:x}",
+                    chat_hash(&id)
                 );
             }
             for reaction in chat.reactions {
