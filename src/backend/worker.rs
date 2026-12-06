@@ -1391,6 +1391,7 @@ pub async fn run(
     worker.load_state();
     worker.backfill();
     worker.backfill_lottie_stickers();
+    worker.backfill_audio_stickers();
     worker.backfill_extended_polls();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
@@ -3197,6 +3198,58 @@ impl Worker {
         }
     }
 
+    /// Reclassify previously unsupported audio stickers without replaying the
+    /// entire message archive. Raw protobufs retain the media keys.
+    fn backfill_audio_stickers(&mut self) {
+        const KEY: &str = "audio_stickers";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let rows = match self.archive.unsupported_with_raw() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("could not read archived audio stickers: {error}");
+                return;
+            }
+        };
+        let mut updated = 0;
+        let mut failed = false;
+        for (chat, id, raw) in rows {
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            if !message.audio_sticker_message.is_set()
+                && !message.get_base_message().audio_sticker_message.is_set()
+            {
+                continue;
+            }
+            let Some(content @ Content::Sticker { .. }) = classify(&message) else {
+                continue;
+            };
+            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
+                continue;
+            };
+            if old.edited {
+                continue;
+            }
+            match self.archive.set_content(&chat, &id, &content, false) {
+                Ok(true) => updated += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("could not reclassify archived audio sticker: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
+            log::warn!("could not mark audio sticker archive migration complete: {error}");
+        }
+        if updated > 0 {
+            log::info!("reclassified {updated} archived audio stickers");
+            self.emit_chats();
+        }
+    }
+
     fn backfill(&mut self) {
         const VERSION: &str = "4";
         if self.archive.meta("derived").ok().flatten().as_deref() == Some(VERSION) {
@@ -3311,35 +3364,41 @@ impl Worker {
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
     fn backfill_view_once(&mut self) {
-        const KEY: &str = "view_once_media";
+        const KEY: &str = "view_once_visible";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
-        let rows = match self.archive.media_with_raw() {
+        let rows = match self.archive.rows_with_raw() {
             Ok(rows) => rows,
             Err(error) => {
-                log::warn!("could not read archived media: {error}");
+                log::warn!("could not read archived messages: {error}");
                 return;
             }
         };
         let mut updated = 0;
         for (chat, id, raw) in rows {
-            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
-                continue;
-            };
-            let Some(content @ Content::PhoneOnly { .. }) = classify(&message) else {
-                continue;
-            };
             let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
                 continue;
             };
-            if existing
-                .content
-                .media()
-                .is_none_or(|media| media.path.is_some())
-            {
+            if !matches!(
+                existing.content,
+                Content::PhoneOnly {
+                    view_once: true,
+                    ..
+                }
+            ) {
                 continue;
             }
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            let Some(mut content) = classify(&message) else {
+                continue;
+            };
+            if matches!(content, Content::PhoneOnly { .. }) {
+                continue;
+            }
+            content.keep_local_paths(&existing.content);
             if self
                 .archive
                 .set_content(&chat, &id, &content, existing.edited)
@@ -3350,7 +3409,7 @@ impl Worker {
         }
         let _ = self.archive.set_meta(KEY, "1");
         if updated > 0 {
-            log::info!("marked {updated} archived messages as view once");
+            log::info!("showed {updated} archived view-once messages as media");
             self.emit_chats();
         }
     }
@@ -4192,6 +4251,11 @@ impl Worker {
         let mut fb_rank = 0usize;
         let mut fb_candidates = 0usize;
         let mut fb_fields: Vec<&'static str> = Vec::new();
+        // Case classes of the ids this device filed its own bot-chat
+        // messages under, beside the echoed target's class above: a bot
+        // echoing another spelling than the phone minted shows here.
+        let (mut filed_upper, mut filed_lower, mut filed_mixed, mut filed_nonhex) =
+            (0usize, 0usize, 0usize, 0usize);
         if secret.is_none() {
             // `messages` returns ascending order, so walk it in reverse
             // for newest-first. (Walking it forwards offered the OLDEST
@@ -4202,6 +4266,18 @@ impl Worker {
             for chat in &candidates {
                 if let Ok(recent) = self.archive.messages(chat, None, 100) {
                     for message in recent.iter().rev().filter(|message| message.from_me) {
+                        let filed = &message.id;
+                        if !filed.chars().all(|c| c.is_ascii_hexdigit()) {
+                            filed_nonhex += 1;
+                        } else if filed.chars().any(|c| c.is_ascii_uppercase())
+                            && filed.chars().any(|c| c.is_ascii_lowercase())
+                        {
+                            filed_mixed += 1;
+                        } else if filed.chars().any(|c| c.is_ascii_uppercase()) {
+                            filed_upper += 1;
+                        } else {
+                            filed_lower += 1;
+                        }
                         if let Ok(Some(raw)) = self.archive.raw(chat, &message.id)
                             && let Some(found) = message_secret_from_raw(&raw)
                                 .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
@@ -4235,7 +4311,7 @@ impl Worker {
             }
         }
         log::info!(
-            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_fields={:?} found={}",
+            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_fields={:?} filed_cases=upper:{},lower:{},mixed:{},nonhex:{} found={}",
             server_of(&request.chat),
             server_of(&request.sender),
             bot_chats,
@@ -4251,6 +4327,10 @@ impl Worker {
             fb_rank,
             fb_candidates,
             fb_fields,
+            filed_upper,
+            filed_lower,
+            filed_mixed,
+            filed_nonhex,
             secret.is_some()
         );
         let _ = request.reply.send(secret);
@@ -10089,6 +10169,22 @@ impl Worker {
                     result,
                 });
             }
+            Command::DownloadStickerAudio { chat, message } => {
+                self.download_sticker_audio(chat, message)
+            }
+            Command::StickerAudioDownloaded { chat, id, result } => {
+                let result = result
+                    .and_then(|path| {
+                        let saved = self.archive.put_sticker_audio_path(&chat, &id, Some(&path));
+                        self.record_download(path, saved)
+                    })
+                    .map_err(|error| failure_text(self.locale, &error));
+                self.emit(Event::StickerAudio {
+                    chat,
+                    message: id,
+                    result,
+                });
+            }
             Command::AvatarFetched { id, full, path } => {
                 self.emit(Event::Avatar { id, full, path })
             }
@@ -11533,6 +11629,16 @@ impl Worker {
                 media.url = None;
                 return Some(Box::new(media.clone()));
             }
+            if let Some(media) = fresh_base
+                .audio_sticker_message
+                .as_option_mut()
+                .and_then(|wrapper| wrapper.message.as_option_mut())
+                .and_then(|inner| inner.sticker_message.as_option_mut())
+            {
+                media.direct_path = Some(direct);
+                media.url = None;
+                return Some(Box::new(media.clone()));
+            }
             None
         };
         let dir = self.download_dir(&chat);
@@ -11687,6 +11793,53 @@ impl Worker {
             )
             .await;
             let _ = commands.send(Command::MotionDownloaded { chat, id, result });
+        });
+    }
+
+    /// Downloads an audio sticker's sound into the cache. It is fetched like
+    /// any attachment: verified, under the size limit, and within the deadline.
+    fn download_sticker_audio(&mut self, chat: ChatId, id: String) {
+        let raw = self.archive.raw(&chat, &id).ok().flatten();
+        let audio = raw
+            .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+            .and_then(|message| sticker_audio_of(message.get_base_message()).cloned());
+        let (client, audio) = match (self.client.clone(), audio) {
+            (Some(client), Some(audio)) if !attachment_is_too_large(audio.file_length) => {
+                (client, audio)
+            }
+            (client, audio) => {
+                let locale = self.locale;
+                let error = match (client, audio) {
+                    (None, _) => crate::i18n::gettext(locale, "Not connected to WhatsApp"),
+                    (_, None) => {
+                        crate::i18n::gettext(locale, "The sticker sound has not arrived")
+                    }
+                    _ => std::borrow::Cow::Owned(attachment_limit_text(locale)),
+                }
+                .into_owned();
+                self.emit(Event::StickerAudio {
+                    chat,
+                    message: id,
+                    result: Err(error),
+                });
+                return;
+            }
+        };
+        let mime = audio
+            .mimetype
+            .clone()
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or_else(|| "audio/ogg".to_owned());
+        let dir = self.dirs.media_cache_dir();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let path = media_path(&dir, &chat, &format!("{id}-sticker-audio"), &mime, None);
+            let result = with_attachment_deadline(
+                attachment_deadline(audio.file_length),
+                download_attachment(&client, &audio, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
+            )
+            .await;
+            let _ = commands.send(Command::StickerAudioDownloaded { chat, id, result });
         });
     }
 
@@ -14222,17 +14375,35 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
     }
 }
 
-/// A Lottie sticker's media lives in FutureProofMessage -> Message -> StickerMessage.
-/// Use the same extraction for both classification and downloads.
+/// A Lottie or audio sticker's media lives in FutureProofMessage -> Message ->
+/// StickerMessage. Use the same extraction for classification and downloads.
 fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
-    base.sticker_message.as_option().or_else(|| {
-        base.lottie_sticker_message
-            .as_option()?
-            .message
-            .as_option()?
-            .sticker_message
-            .as_option()
-    })
+    base.sticker_message
+        .as_option()
+        .or_else(|| {
+            base.lottie_sticker_message
+                .as_option()?
+                .message
+                .as_option()?
+                .sticker_message
+                .as_option()
+        })
+        .or_else(|| {
+            base.audio_sticker_message
+                .as_option()?
+                .message
+                .as_option()?
+                .sticker_message
+                .as_option()
+        })
+}
+
+/// The sound an audio sticker carries beside its picture.
+fn sticker_audio_of(base: &wa::Message) -> Option<&wa::message::AudioMessage> {
+    match sticker_of(base)?.audio.as_ref()? {
+        wa::message::sticker_message::Audio::AudioMessage(audio) => Some(audio),
+        _ => None,
+    }
 }
 
 /// Converts a protocol message to visible content, or `None` for internal
@@ -14292,19 +14463,9 @@ fn debug_set_fields(base: &wa::Message) -> Vec<&'static str> {
 }
 
 fn classify(message: &wa::Message) -> Option<Content> {
-    let content = classify_base(message.get_base_message())?;
-    // Interactive messages travel in the same wrapper, so only media turns
-    // into a placeholder.
-    if message.is_view_once()
-        && let Some(kind) = crate::model::OnceMedia::of(&content)
-    {
-        return Some(Content::PhoneOnly {
-            view_once: true,
-            live_location: false,
-            once: Some(kind),
-        });
-    }
-    Some(content)
+    // View-once media carries its download keys like any other attachment,
+    // so it renders as the media it is instead of a phone-only placeholder.
+    classify_base(message.get_base_message())
 }
 
 /// [`classify`] for a message with its wrappers already removed.
@@ -14425,6 +14586,7 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         return Some(Content::Sticker {
             media: attachment,
             animated: lottie || video || sticker.is_animated.unwrap_or(false),
+            audio: sticker_audio_of(base).map(|_| Default::default()),
         });
     }
     if let Some(location) = base.location_message.as_option() {
@@ -15219,6 +15381,7 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
+            audio: None,
         },
         thumbnail: None,
         bytes,
@@ -15597,12 +15760,26 @@ pub(super) async fn file_outbound(
         let once = crate::model::OnceMedia::of(&content)
             .filter(|kind| *kind == crate::model::OnceMedia::Photo)
             .ok_or_else(|| "View once is only available for photos".to_owned())?;
-        content = Content::PhoneOnly {
-            view_once: true,
-            live_location: false,
-            once: Some(once),
-        };
-        None
+        let _ = once;
+        // Our own view-once photo shows here like any other photo; the
+        // view-once flag still goes out on the wire.
+        let path = media_path(
+            dir,
+            chat,
+            &id,
+            &prepared.mime,
+            prepared.file_name.as_deref(),
+        );
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::fs::write(&path, &prepared.bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(media) = content.media_mut() {
+            media.path = Some(path);
+        }
+        prepared.thumbnail
     } else {
         let path = media_path(
             dir,
@@ -15971,16 +16148,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             diagnostics.unclassified += 1;
             continue;
         };
-        // Normalizing an edit must not remove an outer view-once restriction.
-        if original.is_view_once()
-            && let Some(kind) = crate::model::OnceMedia::of(&content)
-        {
-            content = Content::PhoneOnly {
-                view_once: true,
-                live_location: false,
-                once: Some(kind),
-            };
-        }
+        // View-once media renders as the media it is, edits included.
         if matches!(content, Content::LiveLocation { .. })
             && let Some(last) = info.final_live_location.as_option()
         {
@@ -19827,12 +19995,11 @@ mod tests {
     }
 
     /// View-once media that arrives whole, in any of its wrappers or with
-    /// only the inline flag, is filed as the view-once placeholder for its
-    /// kind, never as an attachment to download. The same wrapper around an
-    /// interactive message, or around plain media, changes nothing else.
+    /// only the inline flag, renders as the media it is, with its download
+    /// keys. The same wrapper around an interactive message, or around
+    /// plain media, changes nothing else.
     #[test]
-    fn view_once_media_becomes_a_placeholder_for_its_kind() {
-        use crate::model::OnceMedia;
+    fn view_once_media_renders_as_media() {
         let photo = || {
             let mut proto = wa::message::ImageMessage::default();
             proto.mimetype = Some("image/jpeg".into());
@@ -19851,13 +20018,6 @@ mod tests {
                 proto
             });
             proto
-        };
-        let placeholder = |kind| {
-            Some(Content::PhoneOnly {
-                view_once: true,
-                live_location: false,
-                once: Some(kind),
-            })
         };
         let wrapped = [
             {
@@ -19878,7 +20038,10 @@ mod tests {
             image(Some(true)),
         ];
         for message in &wrapped {
-            assert_eq!(classify(message), placeholder(OnceMedia::Photo));
+            assert!(matches!(
+                classify(message),
+                Some(Content::Image { .. })
+            ));
         }
         let video = {
             let mut proto = wa::Message::default();
@@ -19893,7 +20056,10 @@ mod tests {
             }));
             proto
         };
-        assert_eq!(classify(&video), placeholder(OnceMedia::Video));
+        assert!(matches!(
+            classify(&video),
+            Some(Content::Video { .. })
+        ));
         let audio = |ptt| {
             let mut proto = wa::Message::default();
             proto.view_once_message_v2 = MessageField::some(wrap({
@@ -19908,8 +20074,20 @@ mod tests {
             }));
             proto
         };
-        assert_eq!(classify(&audio(true)), placeholder(OnceMedia::Voice));
-        assert_eq!(classify(&audio(false)), placeholder(OnceMedia::Audio));
+        assert!(matches!(
+            classify(&audio(true)),
+            Some(Content::Audio {
+                voice_note: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classify(&audio(false)),
+            Some(Content::Audio {
+                voice_note: false,
+                ..
+            })
+        ));
 
         assert!(matches!(
             classify(&image(None)),
@@ -19943,7 +20121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outgoing_view_once_photos_preserve_wire_metadata_without_caching_the_photo() {
+    async fn outgoing_view_once_photos_preserve_wire_metadata_and_show_the_photo() {
         let directory = tempfile::tempdir().unwrap();
         let store = whatsapp_rust::store::SqliteStore::open(
             directory.path().join("session.db").to_str().unwrap(),
@@ -20008,19 +20186,10 @@ mod tests {
             .unwrap();
             assert_eq!(row.quoted, Some(quote.clone()));
             if view_once {
-                assert_eq!(
-                    row.content,
-                    Content::PhoneOnly {
-                        view_once: true,
-                        live_location: false,
-                        once: Some(crate::model::OnceMedia::Photo),
-                    }
-                );
-                assert!(row.thumbnail.is_none());
-                assert!(
-                    !cache.exists(),
-                    "view-once bytes must not be cached locally"
-                );
+                // Our own view-once photo shows here like any other photo.
+                let path = row.content.media().unwrap().path.as_ref().unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3, 4]);
+                assert_eq!(row.thumbnail, Some(vec![1, 2, 3]));
             } else {
                 let path = row.content.media().unwrap().path.as_ref().unwrap();
                 assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3, 4]);
@@ -29602,6 +29771,7 @@ mod saved_download_tests {
         message.content = Content::Sticker {
             media: message.content.media().unwrap().clone(),
             animated: false,
+            audio: None,
         };
         worker.archive.insert_message(&message, None).unwrap();
         let key = (message.chat.clone(), message.id.clone());
@@ -30174,9 +30344,36 @@ mod lottie_sticker_tests {
         let content = classify(&message).expect("recognized Lottie");
         assert!(matches!(
             content,
-            Content::Sticker { media, animated: true } if media.mime == "application/was"
+            Content::Sticker { media, animated: true, .. } if media.mime == "application/was"
         ));
         assert!(sticker_of(message.get_base_message()).is_some());
+    }
+
+    #[test]
+    fn recognizes_audio_sticker_and_keeps_its_sound() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+            Box::new(audio),
+        ));
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
+        let mut message = wa::Message::default();
+        message.audio_sticker_message = MessageField::some(wrapper);
+        let content = classify(&message).expect("recognized audio sticker");
+        assert!(matches!(
+            content,
+            Content::Sticker {
+                media,
+                animated: false,
+                audio: Some(_),
+            } if media.mime == "image/webp"
+        ));
+        assert!(sticker_audio_of(message.get_base_message()).is_some());
     }
 
     #[test]
@@ -30187,7 +30384,7 @@ mod lottie_sticker_tests {
         message.sticker_message = MessageField::some(sticker);
         assert!(matches!(
             classify(&message),
-            Some(Content::Sticker { media, animated: false }) if media.mime == "image/webp"
+            Some(Content::Sticker { media, animated: false, .. }) if media.mime == "image/webp"
         ));
     }
 
@@ -30199,7 +30396,7 @@ mod lottie_sticker_tests {
         message.sticker_message = MessageField::some(sticker);
         assert!(matches!(
             classify(&message),
-            Some(Content::Sticker { media, animated: true }) if media.mime == "video/mp4"
+            Some(Content::Sticker { media, animated: true, .. }) if media.mime == "video/mp4"
         ));
     }
 }

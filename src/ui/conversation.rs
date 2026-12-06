@@ -8826,8 +8826,15 @@ fn content(
                 )
             }
         }
-        Content::Sticker { media, animated } => {
-            picture(ui, view, message, media, width, Some(*animated), actions);
+        Content::Sticker {
+            media,
+            animated,
+            audio,
+        } => {
+            let drawn = picture(ui, view, message, media, width, Some(*animated), actions);
+            if let Some(audio) = audio {
+                sticker_audio_badge(ui, view, message, audio, drawn, actions);
+            }
             None
         }
         Content::Video {
@@ -11160,6 +11167,54 @@ fn motion_clip(
     }
     if let MediaState::Failed(error) = &motion.state {
         response.on_hover_text(error);
+    }
+}
+
+/// Draws an audio sticker's sound badge in the corner of its picture. A click
+/// plays or pauses the sound, downloading it first.
+fn sticker_audio_badge(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    audio: &crate::model::StickerAudio,
+    picture: Rect,
+    actions: &mut Vec<Action>,
+) {
+    if !ui.is_rect_visible(picture) {
+        return;
+    }
+    let badge = Rect::from_min_size(picture.max - vec2(34.0, 34.0), Vec2::splat(28.0));
+    let response = ui
+        .interact(
+            badge,
+            bubble_id(&view.chat.id, &message.id).with("sticker-audio"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        actions.push(Action::ToggleStickerAudio {
+            chat: view.chat.id.clone(),
+            message: message.id.clone(),
+        });
+    }
+    let status = view.player.status(&message.id);
+    let icon = match &audio.state {
+        MediaState::Downloading => None,
+        MediaState::Failed(_) => Some(Icon::CircleAlert),
+        _ if status.state == crate::audio::State::Loading => None,
+        _ if status.state == crate::audio::State::Playing => Some(Icon::Pause),
+        _ => Some(Icon::Volume2),
+    };
+    ui.painter()
+        .circle_filled(badge.center(), 14.0, Color32::from_black_alpha(140));
+    match icon {
+        Some(icon) => theme::paint_icon(ui, icon, badge, 14.0, Color32::WHITE),
+        None => theme::paint_spinner(ui, badge, 16.0, Color32::WHITE),
+    }
+    if let MediaState::Failed(error) = &audio.state {
+        response.on_hover_text(error);
+    } else {
+        response.on_hover_text(crate::i18n::gettext(view.locale, "Sticker sound"));
     }
 }
 
@@ -14908,6 +14963,7 @@ mod reaction_tests {
             row(Content::Sticker {
                 media: media("image/webp", path, Idle),
                 animated: false,
+                audio: None,
             }),
         ]
     }

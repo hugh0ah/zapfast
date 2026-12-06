@@ -835,6 +835,9 @@ pub enum Content {
     Sticker {
         media: Media,
         animated: bool,
+        /// The sound an audio sticker carries beside its picture.
+        #[serde(default)]
+        audio: Option<StickerAudio>,
     },
     /// A WhatsApp sticker pack shared in a chat. Its stickers download when
     /// someone opens it.
@@ -1640,6 +1643,15 @@ impl Content {
             *new = Some(old.clone());
         }
         if let (
+            Self::Sticker { audio: new, .. },
+            Self::Sticker {
+                audio: Some(old), ..
+            },
+        ) = (&mut *self, old)
+        {
+            *new = Some(old.clone());
+        }
+        if let (
             Self::Interactive {
                 card: Some(new), ..
             },
@@ -1669,6 +1681,18 @@ impl Content {
             Self::Image { motion: new, .. },
             Self::Image {
                 motion: Some(old), ..
+            },
+        ) = (&mut *self, other)
+            && new
+                .as_ref()
+                .is_none_or(|new| new.path.is_none() && old.path.is_some())
+        {
+            *new = Some(old.clone());
+        }
+        if let (
+            Self::Sticker { audio: new, .. },
+            Self::Sticker {
+                audio: Some(old), ..
             },
         ) = (&mut *self, other)
             && new
@@ -1715,6 +1739,10 @@ impl Content {
                 motion: Some(motion),
                 ..
             } => forget(&mut motion.path, &mut motion.state),
+            Self::Sticker {
+                audio: Some(audio),
+                ..
+            } => forget(&mut audio.path, &mut audio.state),
             Self::Interactive {
                 card: Some(card), ..
             } => {
@@ -1957,6 +1985,17 @@ impl Media {
 /// A motion photo's clip. Its download keys stay in the archive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Motion {
+    /// Decrypted downloaded file.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// Non-persisted download state.
+    #[serde(skip)]
+    pub state: MediaState,
+}
+
+/// An audio sticker's sound. Its download keys stay in the archive.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StickerAudio {
     /// Decrypted downloaded file.
     #[serde(default)]
     pub path: Option<PathBuf>,
@@ -2995,6 +3034,16 @@ pub enum Action {
     /// Plays a motion photo's clip over its photo, downloading it first, or
     /// goes back to the photo.
     ToggleMotion {
+        chat: ChatId,
+        message: String,
+    },
+    /// Downloads an audio sticker's sound.
+    DownloadStickerAudio {
+        chat: ChatId,
+        message: String,
+    },
+    /// Plays or pauses an audio sticker's sound, downloading it first.
+    ToggleStickerAudio {
         chat: ChatId,
         message: String,
     },
@@ -4674,6 +4723,7 @@ mod tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             row(
