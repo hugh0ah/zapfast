@@ -1301,6 +1301,7 @@ pub async fn run(
         call_devices: crate::calls::DeviceList::default(),
         wa_sender,
         secret_sender,
+        secret_diag: SecretDiag::default(),
         me_pn: None,
         me_lid: None,
         me_name: None,
@@ -1722,6 +1723,17 @@ struct SecretRequest {
     reply: oneshot::Sender<Option<[u8; 32]>>,
 }
 
+/// Session state for [`Worker::answer_secret_request`]: hashed target ids
+/// the core has already asked about, and how many fallback secrets each
+/// has been offered. Hashes only, so the structural log never carries an
+/// identifier.
+#[derive(Default)]
+struct SecretDiag {
+    seen_target_ids: HashSet<u64>,
+    last_target_id: Option<u64>,
+    fallback_attempts: HashMap<u64, usize>,
+}
+
 /// Hands the core the parent secret from ZapFast's own message store when
 /// the core's `msg_secrets` lookup misses. Bot replies (msmsg) are keyed by
 /// `<meta>` echoes whose chat/sender identity family need not match the
@@ -1918,6 +1930,9 @@ struct Worker {
     /// Clone handed to the core's secret resolver at bot build time; the
     /// matching receiver lives in `run`'s select loop.
     secret_sender: mpsc::UnboundedSender<SecretRequest>,
+    /// Bot-reply secret resolution state (hashed target ids, fallback
+    /// attempt counters); see [`SecretDiag`].
+    secret_diag: SecretDiag,
     me_pn: Option<String>,
     me_lid: Option<String>,
     me_name: Option<String>,
@@ -4047,7 +4062,9 @@ impl Worker {
     /// stored, so the sender is ignored here: the parent is found by
     /// message id in the chat as given, canonicalised, or in any bot chat,
     /// and the secret is read off its stored raw protobuf.
-    fn answer_secret_request(&self, request: SecretRequest) {
+    fn answer_secret_request(&mut self, request: SecretRequest) {
+        use std::hash::{Hash, Hasher};
+
         let server_of = |jid: &str| {
             jid.rsplit('@')
                 .next()
@@ -4055,6 +4072,35 @@ impl Worker {
                 .unwrap_or("?")
                 .to_owned()
         };
+        // Structural shape of the echoed target id (never the id itself):
+        // its case class, and whether this session has been asked about
+        // it before. A bot echoing ids in another case than the phone
+        // minted them, or keying replies to ids this device never filed,
+        // shows up here without logging any identifier.
+        let id_hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            request.msg_id.hash(&mut hasher);
+            hasher.finish()
+        };
+        let id_case = {
+            let id = &request.msg_id;
+            if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                "nonhex"
+            } else if id.chars().any(|c| c.is_ascii_uppercase())
+                && id.chars().any(|c| c.is_ascii_lowercase())
+            {
+                "mixed"
+            } else if id.chars().any(|c| c.is_ascii_uppercase()) {
+                "upper"
+            } else {
+                "lower"
+            }
+        };
+        let same_as_prev = self.secret_diag.last_target_id == Some(id_hash);
+        self.secret_diag.last_target_id = Some(id_hash);
+        self.secret_diag.seen_target_ids.insert(id_hash);
+        let distinct_ids = self.secret_diag.seen_target_ids.len();
+
         let mut candidates = vec![request.chat.clone(), self.canonical_str(&request.chat)];
         let mut bot_chats = 0usize;
         if let Ok(chats) = self.archive.chats() {
@@ -4068,59 +4114,141 @@ impl Worker {
         }
         candidates.sort();
         candidates.dedup();
+
+        // The bot may echo the parent id in another case than the phone
+        // minted it (hex ids travel in both spellings), so the exact
+        // lookup tries the id as given, lowercased, and uppercased.
+        let mut id_forms: Vec<(&'static str, String)> = vec![("given", request.msg_id.clone())];
+        let lower = request.msg_id.to_lowercase();
+        if lower != request.msg_id {
+            id_forms.push(("lower", lower));
+        }
+        let upper = request.msg_id.to_uppercase();
+        if upper != request.msg_id {
+            id_forms.push(("upper", upper));
+        }
+
         let mut row_found = false;
         let mut raw_found = false;
-        let mut lookup = |chat: &str| -> Option<[u8; 32]> {
-            if matches!(self.archive.message(chat, &request.msg_id), Ok(Some(_))) {
-                row_found = true;
+        let mut exact_form = "none";
+        let mut secret = None;
+        let lookup = |archive: &Archive,
+                      chat: &str,
+                      id: &str,
+                      row_found: &mut bool,
+                      raw_found: &mut bool|
+         -> Option<[u8; 32]> {
+            if matches!(archive.message(chat, id), Ok(Some(_))) {
+                *row_found = true;
             }
-            let raw = self.archive.raw(chat, &request.msg_id).ok().flatten()?;
-            raw_found = true;
+            let raw = archive.raw(chat, id).ok().flatten()?;
+            *raw_found = true;
             message_secret_from_raw(&raw)
                 .and_then(|secret| <[u8; 32]>::try_from(secret.as_slice()).ok())
         };
-        let secret = candidates.iter().find_map(|chat| lookup(chat));
+        'exact: for (form, id) in &id_forms {
+            for chat in &candidates {
+                if let Some(found) =
+                    lookup(&self.archive, chat, id, &mut row_found, &mut raw_found)
+                {
+                    exact_form = *form;
+                    secret = Some(found);
+                    break 'exact;
+                }
+            }
+        }
         // The core's `<meta>` target id and the id this device filed the
         // parent under can differ (the phone mints one id, the bot echoes
         // another), so an exact-id miss falls back to every chat: the
         // parent is ours, in a bot chat, and carries its secret in raw.
-        let secret = secret.or_else(|| {
-            let chats = self.archive.chats().ok()?;
-            chats.iter().find_map(|chat| lookup(&chat.id))
-        });
+        if secret.is_none()
+            && let Ok(chats) = self.archive.chats()
+        {
+            'sweep: for (form, id) in &id_forms {
+                for chat in &chats {
+                    if let Some(found) =
+                        lookup(&self.archive, &chat.id, id, &mut row_found, &mut raw_found)
+                    {
+                        exact_form = *form;
+                        secret = Some(found);
+                        break 'sweep;
+                    }
+                }
+            }
+        }
         // Last resort: the parent id the bot echoes may match nothing this
         // device filed (the phone's bot-chat sends are not mirrored under
-        // the id the bot answers to). A live bot reply answers our newest
-        // message in that chat, so its secret is the newest own message's
-        // secret there. A wrong guess only fails the same decrypt an
-        // absent secret would, so this cannot lose a message the exact
-        // lookup would have opened.
+        // the id the bot answers to). A live bot reply answers a recent
+        // own message in that chat, so the candidates are the newest own
+        // messages' secrets there. The core asks once per delivery and
+        // the server replays nacked stanzas, so successive asks for the
+        // same target id walk the candidates newest-first: the first ask
+        // offers the newest own secret (the parent of a live reply),
+        // later asks offer older ones (a reply to an earlier message).
+        // A wrong guess only fails the same decrypt an absent secret
+        // would, so this cannot lose a message the exact lookup would
+        // have opened.
         let mut fallback = false;
-        let secret = secret.or_else(|| {
-            let found = candidates.iter().find_map(|chat| {
-                let recent = self.archive.messages(chat, None, 20).ok()?;
-                recent
-                    .iter()
-                    .filter(|message| message.from_me)
-                    .find_map(|message| {
-                        let raw = self.archive.raw(chat, &message.id).ok().flatten()?;
-                        message_secret_from_raw(&raw)
-                            .and_then(|secret| <[u8; 32]>::try_from(secret.as_slice()).ok())
-                    })
-            });
-            fallback = found.is_some();
-            found
-        });
+        let mut fb_rank = 0usize;
+        let mut fb_candidates = 0usize;
+        let mut fb_fields: Vec<&'static str> = Vec::new();
+        if secret.is_none() {
+            // `messages` returns ascending order, so walk it in reverse
+            // for newest-first. (Walking it forwards offered the OLDEST
+            // of the last twenty — never a live reply's parent.)
+            let mut pool: Vec<([u8; 32], Vec<&'static str>)> = Vec::new();
+            for chat in &candidates {
+                if let Ok(recent) = self.archive.messages(chat, None, 20) {
+                    for message in recent.iter().rev().filter(|message| message.from_me) {
+                        if let Ok(Some(raw)) = self.archive.raw(chat, &message.id)
+                            && let Some(found) = message_secret_from_raw(&raw)
+                                .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+                        {
+                            let fields = wa::Message::decode_from_slice(&raw)
+                                .map(|decoded| debug_set_fields(decoded.get_base_message()))
+                                .unwrap_or_default();
+                            pool.push((found, fields));
+                        }
+                    }
+                }
+            }
+            fb_candidates = pool.len();
+            if !pool.is_empty() {
+                if self.secret_diag.fallback_attempts.len() > 256 {
+                    self.secret_diag.fallback_attempts.clear();
+                }
+                let attempt = self
+                    .secret_diag
+                    .fallback_attempts
+                    .entry(id_hash)
+                    .or_insert(0);
+                let index = *attempt % pool.len();
+                *attempt += 1;
+                fb_rank = index + 1;
+                if let Some((found, fields)) = pool.into_iter().nth(index) {
+                    fb_fields = fields;
+                    fallback = true;
+                    secret = Some(found);
+                }
+            }
+        }
         log::info!(
-            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} row_found={} raw_found={} fallback={} found={}",
+            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_fields={:?} found={}",
             server_of(&request.chat),
             server_of(&request.sender),
             bot_chats,
             candidates.len(),
             request.msg_id.len(),
+            id_case,
+            distinct_ids,
+            same_as_prev,
             row_found,
             raw_found,
+            exact_form,
             fallback,
+            fb_rank,
+            fb_candidates,
+            fb_fields,
             secret.is_some()
         );
         let _ = request.reply.send(secret);
@@ -22227,6 +22355,7 @@ mod receipt_tests {
             call_devices: crate::calls::DeviceList::default(),
             wa_sender,
             secret_sender,
+            secret_diag: SecretDiag::default(),
             me_pn: Some(ME.to_owned()),
             me_lid: None,
             me_name: None,
