@@ -18,11 +18,41 @@ pub fn protocol_summary(message: &str) -> Cow<'static, str> {
         summary
     } else if let Some(summary) = receive_summary(message) {
         summary
+    } else if let Some(summary) = msmsg_summary(message) {
+        summary
     } else if let Some(summary) = mlow_summary(message) {
         summary
     } else {
         "protocol diagnostic (private details omitted)".into()
     }
+}
+
+/// Names why a bot reply (`msmsg`) could not be opened, without the ids the
+/// upstream line carries. The categories mirror the library's own failure
+/// stages: no parent secret stored, a secret that does not open the reply,
+/// or an envelope that never named its parent.
+fn msmsg_summary(message: &str) -> Option<Cow<'static, str>> {
+    if !message.contains("msmsg") {
+        return None;
+    }
+    let summary = if message.contains("no message_secret stored") {
+        "bot reply could not be decrypted: no stored secret for its parent message"
+    } else if message.contains("AES-GCM open failed") {
+        "bot reply could not be decrypted: the stored secret did not open it"
+    } else if message.contains("no target_sender resolvable") {
+        "bot reply could not be decrypted: its parent sender is unknown"
+    } else if message.contains("missing target_id") {
+        "bot reply could not be decrypted: it does not name its parent message"
+    } else if message.contains("plaintext is not a Message proto") {
+        "bot reply decrypted to an unreadable payload"
+    } else if message.contains("alternate") && message.contains("lookup failed") {
+        "bot reply could not be decrypted: the alternate secret lookup failed"
+    } else if message.contains("Successfully decrypted msmsg") {
+        "bot reply decrypted"
+    } else {
+        return None;
+    };
+    Some(summary.into())
 }
 
 /// Preserve only an allowlisted collection name and a fixed recovery stage.
