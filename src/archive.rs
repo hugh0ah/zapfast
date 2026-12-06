@@ -2163,6 +2163,29 @@ impl Archive {
             .optional()?)
     }
 
+    /// The first incoming message in a chat after `timestamp`, as a
+    /// history anchor: (id, timestamp). An incoming message's id is the
+    /// peer's, minted on their phone and filed on ours under the same
+    /// spelling, so the phone's anchor lookup finds it; an own message
+    /// sent from a companion may be filed on the phone under another
+    /// key and answer with an empty batch.
+    pub fn incoming_message_after(
+        &self,
+        chat: &str,
+        timestamp: i64,
+    ) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, timestamp FROM messages
+                 WHERE chat = ?1 AND timestamp > ?2 AND from_me = 0
+                 ORDER BY timestamp ASC LIMIT 1",
+                params![chat, timestamp],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Video messages with their raw protobuf.
     pub fn videos_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(

@@ -3472,17 +3472,29 @@ impl Worker {
             if self.pending_older.contains_key(chat) {
                 continue;
             }
-            let (anchor_id, anchor_from_me, anchor_ts) =
-                match self.archive.message_after(chat, *timestamp) {
-                    Ok(Some((id, from_me, ts))) => (id, from_me, ts),
-                    _ => (String::new(), false, now),
+            // Anchor on the first incoming message after the
+            // placeholder: its id is the peer's and the phone finds it.
+            // An own message sent from a companion can answer with an
+            // empty batch, so without an incoming anchor ask by time
+            // alone (empty id), which the phone serves from the
+            // timestamp.
+            let (anchor_id, anchor_from_me, anchor_ts, anchor_form) =
+                match self.archive.incoming_message_after(chat, *timestamp) {
+                    Ok(Some((id, ts))) => (id, false, ts, "incoming"),
+                    _ => match self.archive.message_after(chat, *timestamp) {
+                        Ok(Some((_, _, ts))) => (String::new(), false, ts, "time"),
+                        _ => (String::new(), false, now, "now"),
+                    },
                 };
             if self.request_history(chat.clone(), anchor_id, anchor_from_me, anchor_ts, false, true)
             {
                 asks += 1;
                 // The hash lets the batch lines below be matched to this
                 // ask without naming the chat.
-                log::info!("view-once ask: chat={:x}", chat_hash(chat));
+                log::info!(
+                    "view-once ask: chat={:x} anchor={anchor_form}",
+                    chat_hash(chat)
+                );
             }
         }
         if !per_chat.is_empty() {
