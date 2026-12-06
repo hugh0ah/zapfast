@@ -1346,7 +1346,7 @@ pub async fn run(
         channel_list_generation: 0,
         pending_older: HashMap::new(),
         view_once_steps: HashMap::new(),
-        view_once_pending: HashSet::new(),
+        view_once_pending: HashMap::new(),
         older_warned: HashSet::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
@@ -2102,9 +2102,10 @@ struct Worker {
     /// newest, the placeholder itself, oldest), a filled placeholder
     /// clears it. Session-only; a restart starts over.
     view_once_steps: HashMap<ChatId, u8>,
-    /// Chats with a view-once sweep ask in flight, so the answering
-    /// batch can advance or clear the ladder.
-    view_once_pending: std::collections::HashSet<ChatId>,
+    /// Chats with a view-once ask in flight, with the placeholder it
+    /// is chasing (id, timestamp, from_me), so the answering batch can
+    /// advance the ladder and re-ask at once.
+    view_once_pending: HashMap<ChatId, (String, i64, bool)>,
     /// Chats already told that the phone did not answer; cleared when the
     /// phone sends that chat's history or the link reconnects.
     older_warned: HashSet<ChatId>,
@@ -3460,6 +3461,68 @@ impl Worker {
         (chat.to_owned(), form)
     }
 
+    /// Asks the phone for the history batch that should carry one
+    /// view-once placeholder, at the chat's current ladder step. The
+    /// phone answers some chats' asks with an empty batch and serves
+    /// others in full, under every anchor form tried so far; which
+    /// anchor a chat needs is not knowable in advance, so the ladder
+    /// climbs per chat: first incoming message after the placeholder,
+    /// then the newest message, then the placeholder itself, then the
+    /// oldest (the classic paging anchor, which at least proves
+    /// whether the phone serves the chat at all). A batch that fills
+    /// nothing advances the ladder and re-asks at once; a fill clears
+    /// it. An empty-id ask is never answered, so every rung names a
+    /// real message.
+    fn ask_view_once(
+        &mut self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        ph_from_me: bool,
+    ) -> bool {
+        let step = self.view_once_steps.get(chat).copied().unwrap_or(0);
+        let self_anchor = (ph_id.to_owned(), ph_from_me, ph_ts, "self");
+        let (anchor_id, anchor_from_me, anchor_ts, anchor_form) = match step {
+            1 => match self.archive.newest_message(chat) {
+                Ok(Some((id, from_me, ts))) => (id, from_me, ts, "newest"),
+                _ => self_anchor,
+            },
+            2 => self_anchor,
+            3 => match self.archive.oldest(chat) {
+                Ok(Some(oldest)) => (oldest.id, oldest.from_me, oldest.timestamp, "oldest"),
+                _ => self_anchor,
+            },
+            _ => match self.archive.incoming_message_after(chat, ph_ts) {
+                Ok(Some((id, ts))) => (id, false, ts, "incoming"),
+                _ => match self.archive.message_after(chat, ph_ts) {
+                    Ok(Some((id, from_me, ts))) => (id, from_me, ts, "after"),
+                    _ => self_anchor,
+                },
+            },
+        };
+        let (wire_chat, wire_form) = self.history_wire_chat(chat);
+        if !self.request_history_wire(
+            chat.clone(),
+            &wire_chat,
+            anchor_id,
+            anchor_from_me,
+            anchor_ts,
+            false,
+            true,
+        ) {
+            return false;
+        }
+        self.view_once_pending
+            .insert(chat.clone(), (ph_id.to_owned(), ph_ts, ph_from_me));
+        // The hash lets the batch lines be matched to this ask without
+        // naming the chat.
+        log::info!(
+            "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form} step={step}",
+            chat_hash(chat)
+        );
+        true
+    }
+
     /// Re-asks the phone for the history around view-once placeholders
     /// filed without a raw body. The ask in `ingest_undecryptable` only
     /// fires when the unavailable fanout lands, so a placeholder filed
@@ -3502,55 +3565,8 @@ impl Worker {
             if self.pending_older.contains_key(chat) {
                 continue;
             }
-            // The phone answers some chats' asks with an empty batch
-            // and serves others in full, under every anchor form tried
-            // so far; which anchor a chat needs is not knowable in
-            // advance, so the sweep climbs a ladder per chat: first
-            // incoming message after the placeholder, then the newest
-            // message, then the placeholder itself, then the oldest
-            // (the classic paging anchor, which at least proves
-            // whether the phone serves the chat at all). A batch that
-            // fills nothing advances the ladder; a fill clears it. An
-            // empty-id ask is never answered, so every rung names a
-            // real message.
-            let step = self.view_once_steps.get(chat).copied().unwrap_or(0);
-            let self_anchor = (ph_id.clone(), *ph_from_me, *timestamp, "self");
-            let (anchor_id, anchor_from_me, anchor_ts, anchor_form) = match step {
-                1 => match self.archive.newest_message(chat) {
-                    Ok(Some((id, from_me, ts))) => (id, from_me, ts, "newest"),
-                    _ => self_anchor,
-                },
-                2 => self_anchor,
-                3 => match self.archive.oldest(chat) {
-                    Ok(Some(oldest)) => (oldest.id, oldest.from_me, oldest.timestamp, "oldest"),
-                    _ => self_anchor,
-                },
-                _ => match self.archive.incoming_message_after(chat, *timestamp) {
-                    Ok(Some((id, ts))) => (id, false, ts, "incoming"),
-                    _ => match self.archive.message_after(chat, *timestamp) {
-                        Ok(Some((id, from_me, ts))) => (id, from_me, ts, "after"),
-                        _ => self_anchor,
-                    },
-                },
-            };
-            let (wire_chat, wire_form) = self.history_wire_chat(chat);
-            if self.request_history_wire(
-                chat.clone(),
-                &wire_chat,
-                anchor_id,
-                anchor_from_me,
-                anchor_ts,
-                false,
-                true,
-            ) {
+            if self.ask_view_once(chat, ph_id, *timestamp, *ph_from_me) {
                 asks += 1;
-                self.view_once_pending.insert(chat.clone());
-                // The hash lets the batch lines below be matched to this
-                // ask without naming the chat.
-                log::info!(
-                    "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form} step={step}",
-                    chat_hash(chat)
-                );
             }
         }
         if !per_chat.is_empty() {
@@ -7123,7 +7139,8 @@ impl Worker {
                     true,
                 );
                 if asked {
-                    self.view_once_pending.insert(chat);
+                    self.view_once_pending
+                        .insert(chat, (id.clone(), info.timestamp.timestamp(), from_me));
                 }
                 log::info!(
                     "view-once placeholder filed; history ask {}",
@@ -7945,18 +7962,27 @@ impl Worker {
             }
             // A sweep ask's batch: a fill clears the chat's anchor
             // ladder, anything else (empty batch, or one that never
-            // touched the placeholder) climbs to the next anchor.
-            if !metadata && self.view_once_pending.remove(&id) {
+            // touched the placeholder) climbs to the next anchor and
+            // re-asks at once, so one sweep walks the whole ladder.
+            if !metadata && let Some((ph_id, ph_ts, ph_from_me)) = self.view_once_pending.remove(&id)
+            {
                 if view_once_filled > 0 {
                     self.view_once_steps.remove(&id);
                 } else {
                     let step = self.view_once_steps.entry(id.clone()).or_insert(0);
+                    let advanced = *step < 3;
                     *step = (*step + 1).min(3);
+                    let step = *step;
                     log::info!(
-                        "view-once batch unfilled: chat={:x} next_step={}",
-                        chat_hash(&id),
-                        *step
+                        "view-once batch unfilled: chat={:x} next_step={step}",
+                        chat_hash(&id)
                     );
+                    // The last rung does not re-ask: the ladder is spent
+                    // for this session and the next connection's sweep
+                    // tries the oldest anchor once more.
+                    if advanced {
+                        self.ask_view_once(&id, &ph_id, ph_ts, ph_from_me);
+                    }
                 }
             }
             for reaction in chat.reactions {
@@ -23043,7 +23069,7 @@ mod receipt_tests {
             channel_list_generation: 0,
             pending_older: HashMap::new(),
             view_once_steps: HashMap::new(),
-            view_once_pending: HashSet::new(),
+            view_once_pending: HashMap::new(),
             older_warned: HashSet::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
