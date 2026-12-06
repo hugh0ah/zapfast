@@ -13705,7 +13705,7 @@ fn outgoing_location(
 
 /// Extracts quote and mention context from a message.
 fn context_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
-    if let Some(inner) = bot_replies::invoked(base) {
+    if let Some(inner) = bot_replies::wrapped(base) {
         return context_of(inner);
     }
     if let Some(reply) = base.rich_response_message.as_option() {
@@ -13962,7 +13962,7 @@ fn classify(message: &wa::Message) -> Option<Content> {
 
 /// [`classify`] for a message with its wrappers already removed.
 fn classify_base(base: &wa::Message) -> Option<Content> {
-    if let Some(inner) = bot_replies::invoked(base) {
+    if let Some(inner) = bot_replies::wrapped(base) {
         return classify_base(inner);
     }
     if let Some(text) = base.text_content() {

@@ -5,6 +5,11 @@
 //! code, a table, a formula, an image, or a map. The parts that are text at
 //! heart become one text message, code in a WhatsApp monospace block; a reply
 //! with none of them shows as an unsupported message rather than vanishing.
+//!
+//! Agents such as Muse wrap their messages in `bot_task_message` and
+//! `bot_forwarded_message` instead. Those wrappers carry an ordinary message
+//! inside, so they are unwrapped the same way; internal traffic inside one
+//! still classifies as nothing.
 
 use super::*;
 use whatsapp_rust::waproto::whatsapp::AIRichResponseMessage;
@@ -20,6 +25,29 @@ pub(super) fn invoked(base: &wa::Message) -> Option<&wa::Message> {
         .as_option()
         .and_then(|wrapper| wrapper.message.as_option())
         .map(|inner| inner.get_base_message())
+}
+
+/// The message inside a bot task, unwrapped the same way.
+pub(super) fn task(base: &wa::Message) -> Option<&wa::Message> {
+    base.bot_task_message
+        .as_option()
+        .and_then(|wrapper| wrapper.message.as_option())
+        .map(|inner| inner.get_base_message())
+}
+
+/// The message inside a forwarded bot message, unwrapped the same way.
+pub(super) fn forwarded(base: &wa::Message) -> Option<&wa::Message> {
+    base.bot_forwarded_message
+        .as_option()
+        .and_then(|wrapper| wrapper.message.as_option())
+        .map(|inner| inner.get_base_message())
+}
+
+/// The message inside any bot wrapper: an invocation, a task, or a forward.
+pub(super) fn wrapped(base: &wa::Message) -> Option<&wa::Message> {
+    invoked(base)
+        .or_else(|| task(base))
+        .or_else(|| forwarded(base))
 }
 
 /// A rich response as the text it reads as.
@@ -249,6 +277,54 @@ mod tests {
             Some(Content::text("@Meta AI what is a moth?"))
         );
         assert_eq!(mentioned_of(&invocation), ["fixture@bot"]);
+    }
+
+    #[test]
+    fn a_task_and_a_forward_show_the_message_inside_them() {
+        let text_inside = |body: &str| {
+            let mut proto = wa::Message::default();
+            proto.extended_text_message = MessageField::some({
+                let mut proto = wa::message::ExtendedTextMessage::default();
+                proto.text = Some(body.into());
+                proto
+            });
+            proto
+        };
+        let wrap = |inner: wa::Message| {
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = MessageField::some(inner);
+            wrapper
+        };
+        let task = {
+            let mut proto = wa::Message::default();
+            proto.bot_task_message =
+                MessageField::some(wrap(text_inside("Done: the report is ready")));
+            proto
+        };
+        assert_eq!(
+            classify(&task),
+            Some(Content::text("Done: the report is ready"))
+        );
+        let forwarded = {
+            let mut proto = wa::Message::default();
+            proto.bot_forwarded_message = MessageField::some(wrap(text_inside("Forwarded answer")));
+            proto
+        };
+        assert_eq!(
+            classify(&forwarded),
+            Some(Content::text("Forwarded answer"))
+        );
+        // Internal traffic inside a task wrapper stays internal.
+        let bundle = {
+            let mut proto = wa::Message::default();
+            proto.bot_task_message = MessageField::some(wrap({
+                let mut proto = wa::Message::default();
+                proto.message_history_bundle = MessageField::some(Default::default());
+                proto
+            }));
+            proto
+        };
+        assert_eq!(classify(&bundle), None);
     }
 
     #[test]
