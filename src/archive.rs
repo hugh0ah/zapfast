@@ -2145,7 +2145,8 @@ impl Archive {
     /// The first message in a chat after `timestamp`, as a history anchor:
     /// (id, from_me, timestamp). A batch asked for before this anchor
     /// includes everything up to it, a placeholder at `timestamp` among
-    /// them.
+    /// them. Local-only entries (call log, timers) are skipped: the
+    /// phone never held them and cannot anchor on them.
     pub fn message_after(
         &self,
         chat: &str,
@@ -2156,8 +2157,26 @@ impl Archive {
             .query_row(
                 "SELECT id, from_me, timestamp FROM messages
                  WHERE chat = ?1 AND timestamp > ?2
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
                  ORDER BY timestamp ASC LIMIT 1",
                 params![chat, timestamp],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The newest message in a chat, as a history anchor: (id, from_me,
+    /// timestamp). Local-only entries are skipped, as in
+    /// [`Self::message_after`].
+    pub fn newest_message(&self, chat: &str) -> Result<Option<(String, bool, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, from_me, timestamp FROM messages
+                 WHERE chat = ?1
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp DESC LIMIT 1",
+                params![chat],
                 |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
             )
             .optional()?)
@@ -2179,6 +2198,7 @@ impl Archive {
             .query_row(
                 "SELECT id, timestamp FROM messages
                  WHERE chat = ?1 AND timestamp > ?2 AND from_me = 0
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
                  ORDER BY timestamp ASC LIMIT 1",
                 params![chat, timestamp],
                 |row| Ok((row.get(0)?, row.get(1)?)),

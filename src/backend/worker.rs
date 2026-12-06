@@ -1345,6 +1345,8 @@ pub async fn run(
         presence_generation: 0,
         channel_list_generation: 0,
         pending_older: HashMap::new(),
+        view_once_steps: HashMap::new(),
+        view_once_pending: HashSet::new(),
         older_warned: HashSet::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
@@ -2095,6 +2097,14 @@ struct Worker {
     channel_list_generation: u64,
     /// Pending phone-history requests by chat.
     pending_older: HashMap<ChatId, OlderRequest>,
+    /// Which anchor the view-once sweep tries next per chat: a batch
+    /// that comes back empty advances the ladder (incoming-after,
+    /// newest, the placeholder itself, oldest), a filled placeholder
+    /// clears it. Session-only; a restart starts over.
+    view_once_steps: HashMap<ChatId, u8>,
+    /// Chats with a view-once sweep ask in flight, so the answering
+    /// batch can advance or clear the ladder.
+    view_once_pending: std::collections::HashSet<ChatId>,
     /// Chats already told that the phone did not answer; cleared when the
     /// phone sends that chat's history or the link reconnects.
     older_warned: HashSet<ChatId>,
@@ -3476,35 +3486,53 @@ impl Worker {
             }
         };
         let now = crate::util::now();
-        // Newest placeholder per chat (the query is newest-first).
-        let mut per_chat: Vec<(ChatId, i64)> = Vec::new();
-        for (chat, _id, timestamp, _from_me) in &placeholders {
+        // Newest placeholder per chat (the query is newest-first):
+        // (chat, placeholder id, timestamp, from_me).
+        let mut per_chat: Vec<(ChatId, String, i64, bool)> = Vec::new();
+        for (chat, id, timestamp, from_me) in &placeholders {
             if now - timestamp > SWEEP_AGE_SECS {
                 continue;
             }
-            if !per_chat.iter().any(|(known, _)| known == chat) {
-                per_chat.push((chat.clone(), *timestamp));
+            if !per_chat.iter().any(|(known, ..)| known == chat) {
+                per_chat.push((chat.clone(), id.clone(), *timestamp, *from_me));
             }
         }
         let mut asks = 0usize;
-        for (chat, timestamp) in per_chat.iter().take(SWEEP_CHATS) {
+        for (chat, ph_id, timestamp, ph_from_me) in per_chat.iter().take(SWEEP_CHATS) {
             if self.pending_older.contains_key(chat) {
                 continue;
             }
-            // Anchor on the first incoming message after the
-            // placeholder: its id is the peer's and the phone finds it.
-            // An own message sent from a companion can answer with an
-            // empty batch, so without an incoming anchor ask by time
-            // alone (empty id), which the phone serves from the
-            // timestamp.
-            let (anchor_id, anchor_from_me, anchor_ts, anchor_form) =
-                match self.archive.incoming_message_after(chat, *timestamp) {
+            // The phone answers some chats' asks with an empty batch
+            // and serves others in full, under every anchor form tried
+            // so far; which anchor a chat needs is not knowable in
+            // advance, so the sweep climbs a ladder per chat: first
+            // incoming message after the placeholder, then the newest
+            // message, then the placeholder itself, then the oldest
+            // (the classic paging anchor, which at least proves
+            // whether the phone serves the chat at all). A batch that
+            // fills nothing advances the ladder; a fill clears it. An
+            // empty-id ask is never answered, so every rung names a
+            // real message.
+            let step = self.view_once_steps.get(chat).copied().unwrap_or(0);
+            let self_anchor = (ph_id.clone(), *ph_from_me, *timestamp, "self");
+            let (anchor_id, anchor_from_me, anchor_ts, anchor_form) = match step {
+                1 => match self.archive.newest_message(chat) {
+                    Ok(Some((id, from_me, ts))) => (id, from_me, ts, "newest"),
+                    _ => self_anchor,
+                },
+                2 => self_anchor,
+                3 => match self.archive.oldest(chat) {
+                    Ok(Some(oldest)) => (oldest.id, oldest.from_me, oldest.timestamp, "oldest"),
+                    _ => self_anchor,
+                },
+                _ => match self.archive.incoming_message_after(chat, *timestamp) {
                     Ok(Some((id, ts))) => (id, false, ts, "incoming"),
                     _ => match self.archive.message_after(chat, *timestamp) {
-                        Ok(Some((_, _, ts))) => (String::new(), false, ts, "time"),
-                        _ => (String::new(), false, now, "now"),
+                        Ok(Some((id, from_me, ts))) => (id, from_me, ts, "after"),
+                        _ => self_anchor,
                     },
-                };
+                },
+            };
             let (wire_chat, wire_form) = self.history_wire_chat(chat);
             if self.request_history_wire(
                 chat.clone(),
@@ -3516,10 +3544,11 @@ impl Worker {
                 true,
             ) {
                 asks += 1;
+                self.view_once_pending.insert(chat.clone());
                 // The hash lets the batch lines below be matched to this
                 // ask without naming the chat.
                 log::info!(
-                    "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form}",
+                    "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form} step={step}",
                     chat_hash(chat)
                 );
             }
@@ -7075,15 +7104,27 @@ impl Worker {
         }
         if unavailable == wa_events::UnavailableType::ViewOnce {
             // The fanout carried no keys, but the phone's history holds
-            // the full message; ask for the recent batch so it can
-            // replace this placeholder. The PDO resend asks for the
-            // message itself; this is the fallback for phones that
-            // answer history but not the resend.
+            // the full message; ask for the batch ending at this
+            // placeholder so it can replace it. The PDO resend asks
+            // for the message itself; this is the fallback for phones
+            // that answer history but not the resend. An empty-id ask
+            // is never answered, so the placeholder itself anchors.
             if self.pending_older.contains_key(&chat) {
                 log::info!("view-once placeholder filed; history ask skipped (request pending)");
             } else {
-                let asked =
-                    self.request_history(chat, String::new(), false, crate::util::now(), false, true);
+                let (wire_chat, _) = self.history_wire_chat(&chat);
+                let asked = self.request_history_wire(
+                    chat.clone(),
+                    &wire_chat,
+                    id.clone(),
+                    from_me,
+                    info.timestamp.timestamp(),
+                    false,
+                    true,
+                );
+                if asked {
+                    self.view_once_pending.insert(chat);
+                }
                 log::info!(
                     "view-once placeholder filed; history ask {}",
                     if asked { "fired" } else { "not sent (offline)" }
@@ -7901,6 +7942,22 @@ impl Worker {
                     "view-once history: filled={view_once_filled} still_masked={view_once_still_masked} chat={:x}",
                     chat_hash(&id)
                 );
+            }
+            // A sweep ask's batch: a fill clears the chat's anchor
+            // ladder, anything else (empty batch, or one that never
+            // touched the placeholder) climbs to the next anchor.
+            if !metadata && self.view_once_pending.remove(&id) {
+                if view_once_filled > 0 {
+                    self.view_once_steps.remove(&id);
+                } else {
+                    let step = self.view_once_steps.entry(id.clone()).or_insert(0);
+                    *step = (*step + 1).min(3);
+                    log::info!(
+                        "view-once batch unfilled: chat={:x} next_step={}",
+                        chat_hash(&id),
+                        *step
+                    );
+                }
             }
             for reaction in chat.reactions {
                 self.apply_history_reaction(&id, reaction, &secrets);
@@ -22985,6 +23042,8 @@ mod receipt_tests {
             presence_generation: 0,
             channel_list_generation: 0,
             pending_older: HashMap::new(),
+            view_once_steps: HashMap::new(),
+            view_once_pending: HashSet::new(),
             older_warned: HashSet::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
