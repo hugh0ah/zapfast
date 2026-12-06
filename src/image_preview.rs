@@ -389,7 +389,9 @@ impl StickerPreview {
             .and_then(crate::sticker_meta::read)
             .unwrap_or_default();
         Self {
-            animated: lottie || bytes.as_deref().is_some_and(crate::animation::webp_moves),
+            animated: lottie
+                || is_video(&path)
+                || bytes.as_deref().is_some_and(crate::animation::webp_moves),
             hash: bytes
                 .as_deref()
                 .map(crate::backend::sticker_store::content_hash),
@@ -567,6 +569,14 @@ mod tests {
         moving.extend(std::iter::repeat_n(0u8, 256));
         moving.extend_from_slice(b"ANIM");
         std::fs::write(&path, &moving).expect("writes");
+        assert!(StickerPreview::new(path).animated());
+    }
+
+    #[test]
+    fn a_video_sticker_moves_in_the_preview() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("clip.mp4");
+        std::fs::write(&path, b"\0\0\0\x18ftypmp42").expect("writes");
         assert!(StickerPreview::new(path).animated());
     }
 

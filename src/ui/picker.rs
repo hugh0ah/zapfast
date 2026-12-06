@@ -2089,6 +2089,11 @@ fn probe_motion(path: &Path) -> Option<bool> {
     if path.extension().is_some_and(|extension| extension == "was") {
         return Some(true);
     }
+    // A video sticker is a clip: it moves by definition, and the still
+    // image loader cannot draw it at all.
+    if crate::model::gallery_kind_for_path(path) == Some(crate::model::GalleryKind::Video) {
+        return Some(true);
+    }
     let mut head = [0u8; 64];
     let mut file = std::fs::File::open(path).ok()?;
     let read = std::io::Read::read(&mut file, &mut head).ok()?;
@@ -2141,6 +2146,16 @@ mod motion_tests {
         let ctx = egui::Context::default();
         assert!(moves(&ctx, &path));
         assert!(moves(&ctx, &path), "the picker memo survives frames");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_video_sticker_moves_without_a_webp_header() {
+        let dir = std::env::temp_dir().join(format!("zapfast-motion-video-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("creates temporary directory");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, b"\0\0\0\x18ftypmp42").expect("writes mp4 header");
+        assert_eq!(probe_motion(&path), Some(true));
         let _ = std::fs::remove_dir_all(dir);
     }
 

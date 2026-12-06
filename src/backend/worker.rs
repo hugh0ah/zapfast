@@ -14060,6 +14060,12 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         let lottie = base.lottie_sticker_message.is_set()
             || sticker.is_lottie.unwrap_or(false)
             || sticker.mimetype.as_deref() == Some("application/was");
+        // A video sticker is a clip wearing a sticker's clothes: it moves
+        // whether or not the sender set the animated flag.
+        let video = sticker
+            .mimetype
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("video/"));
         let mut attachment = media(
             sticker.mimetype.as_ref(),
             sticker.file_length,
@@ -14071,7 +14077,7 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         }
         return Some(Content::Sticker {
             media: attachment,
-            animated: lottie || sticker.is_animated.unwrap_or(false),
+            animated: lottie || video || sticker.is_animated.unwrap_or(false),
         });
     }
     if let Some(location) = base.location_message.as_option() {
@@ -29832,6 +29838,18 @@ mod lottie_sticker_tests {
         assert!(matches!(
             classify(&message),
             Some(Content::Sticker { media, animated: false }) if media.mime == "image/webp"
+        ));
+    }
+
+    #[test]
+    fn a_video_sticker_moves_even_without_the_animated_flag() {
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("video/mp4".to_owned());
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(sticker);
+        assert!(matches!(
+            classify(&message),
+            Some(Content::Sticker { media, animated: true }) if media.mime == "video/mp4"
         ));
     }
 }
