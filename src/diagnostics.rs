@@ -76,7 +76,15 @@ fn msmsg_sweep_summary(message: &str) -> Option<Cow<'static, str>> {
     let (sender_form, rest) = form_after(
         rest,
         " sender_form=",
-        &["primary", "alternate", "own_pn", "own_lid", "none"],
+        &[
+            "primary",
+            "alternate",
+            "own_pn",
+            "own_lid",
+            "bot_sender",
+            "bot_chat",
+            "none",
+        ],
     )?;
     // Longer names first: "reply" is a prefix of "reply_lower".
     let (msg_id_form, rest) = form_after(
@@ -92,7 +100,11 @@ fn msmsg_sweep_summary(message: &str) -> Option<Cow<'static, str>> {
             "none",
         ],
     )?;
-    let (bot_form, _) = form_after(rest, " bot_form=", &["sender", "chat", "bot_alt", "none"])?;
+    let (bot_form, _) = form_after(
+        rest,
+        " bot_form=",
+        &["sender", "chat", "bot_alt", "bot_lid", "bot_pn", "none"],
+    )?;
     Some(if opened {
         format!(
             "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
