@@ -4195,10 +4195,12 @@ impl Worker {
         if secret.is_none() {
             // `messages` returns ascending order, so walk it in reverse
             // for newest-first. (Walking it forwards offered the OLDEST
-            // of the last twenty — never a live reply's parent.)
+            // of the last twenty — never a live reply's parent.) The
+            // window is wide because a nacked stanza can be replayed
+            // long after its parent scrolled past the recent few.
             let mut pool: Vec<([u8; 32], Vec<&'static str>)> = Vec::new();
             for chat in &candidates {
-                if let Ok(recent) = self.archive.messages(chat, None, 20) {
+                if let Ok(recent) = self.archive.messages(chat, None, 100) {
                     for message in recent.iter().rev().filter(|message| message.from_me) {
                         if let Ok(Some(raw)) = self.archive.raw(chat, &message.id)
                             && let Some(found) = message_secret_from_raw(&raw)
