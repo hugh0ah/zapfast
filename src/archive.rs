@@ -2120,6 +2120,49 @@ impl Archive {
         rows.collect()
     }
 
+    /// View-once placeholders filed without a raw body (the fanout carried
+    /// no keys), newest first: (chat, id, timestamp, from_me). These are
+    /// the rows a history batch from the phone can still fill in.
+    pub fn view_once_placeholders(&self) -> Result<Vec<(String, String, i64, bool)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, timestamp, from_me FROM messages
+             WHERE raw IS NULL AND json_valid(content)
+             AND json_extract(content, '$.kind') = 'phoneonly'
+             AND json_extract(content, '$.view_once') = 1
+             ORDER BY timestamp DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// The first message in a chat after `timestamp`, as a history anchor:
+    /// (id, from_me, timestamp). A batch asked for before this anchor
+    /// includes everything up to it, a placeholder at `timestamp` among
+    /// them.
+    pub fn message_after(
+        &self,
+        chat: &str,
+        timestamp: i64,
+    ) -> Result<Option<(String, bool, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, from_me, timestamp FROM messages
+                 WHERE chat = ?1 AND timestamp > ?2
+                 ORDER BY timestamp ASC LIMIT 1",
+                params![chat, timestamp],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
     /// Video messages with their raw protobuf.
     pub fn videos_with_raw(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(

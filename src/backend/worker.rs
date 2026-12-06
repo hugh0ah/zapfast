@@ -1722,7 +1722,32 @@ struct SecretRequest {
     chat: String,
     sender: String,
     msg_id: String,
-    reply: oneshot::Sender<Option<[u8; 32]>>,
+    /// The core's fallback sweep asks for every candidate secret the
+    /// archive holds for the chat instead of the one best guess.
+    candidates: bool,
+    reply: oneshot::Sender<SecretAnswer>,
+}
+
+/// The worker's answer to a [`SecretRequest`]: the one secret the exact
+/// lookup or the fallback walk settled on, or the whole candidate pool
+/// for the core's sweep.
+enum SecretAnswer {
+    One(Option<[u8; 32]>),
+    Many(Vec<[u8; 32]>),
+}
+
+/// The own-message secrets of the bot chats, newest first, with the
+/// structural facts the resolver log carries beside them: the newest own
+/// message's fingerprint (so the fallback walk can restart when a send
+/// lands) and the case classes of the filed ids (a bot echoing another
+/// spelling than the phone minted shows there).
+struct BotSecretPool {
+    secrets: Vec<([u8; 32], Vec<&'static str>)>,
+    newest_own: Option<(i64, u64)>,
+    filed_upper: usize,
+    filed_lower: usize,
+    filed_mixed: usize,
+    filed_nonhex: usize,
 }
 
 /// Session state for [`Worker::answer_secret_request`]: hashed target ids
@@ -1765,12 +1790,39 @@ impl OriginalMessageResolver for ArchiveSecretResolver {
             chat: chat.to_owned(),
             sender: sender.to_owned(),
             msg_id: msg_id.to_owned(),
+            candidates: false,
             reply,
         };
         if self.requests.send(request).is_err() {
             return None;
         }
-        answer.await.ok().flatten()
+        match answer.await {
+            Ok(SecretAnswer::One(secret)) => secret,
+            _ => None,
+        }
+    }
+
+    async fn resolve_msg_secret_candidates(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Vec<[u8; 32]> {
+        let (reply, answer) = oneshot::channel();
+        let request = SecretRequest {
+            chat: chat.to_owned(),
+            sender: sender.to_owned(),
+            msg_id: msg_id.to_owned(),
+            candidates: true,
+            reply,
+        };
+        if self.requests.send(request).is_err() {
+            return Vec::new();
+        }
+        match answer.await {
+            Ok(SecretAnswer::Many(secrets)) => secrets,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -2269,6 +2321,9 @@ struct HistoryDiagnostics {
     standalone_pins: usize,
     pin_metadata: usize,
     pin_add_ons: usize,
+    /// Entries whose body is full view-once media (wrapper or flagged
+    /// media): the phone serving these is what fills a placeholder.
+    view_once_full: usize,
 }
 
 struct HistoryPollUpdate {
@@ -3367,6 +3422,67 @@ impl Worker {
         }
     }
 
+    /// Re-asks the phone for the history around view-once placeholders
+    /// filed without a raw body. The ask in `ingest_undecryptable` only
+    /// fires when the unavailable fanout lands, so a placeholder filed
+    /// before that ask existed — or whose ask the phone left unanswered
+    /// — would stand for ever. Each chat with one gets a background
+    /// history request anchored just after its newest placeholder, so
+    /// the batch before the anchor includes it and the full message
+    /// replaces the placeholder when the phone serves it. Runs on every
+    /// connection; the pending-request guard keeps it to one ask per
+    /// chat at a time, and a replaced placeholder leaves the query.
+    fn sweep_view_once_placeholders(&mut self) {
+        // Media older than this is long gone from the servers, and the
+        // phone's copy with it once viewed; asking only spends the
+        // phone's patience.
+        const SWEEP_AGE_SECS: i64 = 30 * 86_400;
+        // A burst of history asks on connect is what the phone's rate
+        // limit punishes; the newest chats first, the rest next time.
+        const SWEEP_CHATS: usize = 8;
+        let placeholders = match self.archive.view_once_placeholders() {
+            Ok(placeholders) => placeholders,
+            Err(error) => {
+                log::warn!("could not list view-once placeholders: {error}");
+                return;
+            }
+        };
+        let now = crate::util::now();
+        // Newest placeholder per chat (the query is newest-first).
+        let mut per_chat: Vec<(ChatId, i64)> = Vec::new();
+        for (chat, _id, timestamp, _from_me) in &placeholders {
+            if now - timestamp > SWEEP_AGE_SECS {
+                continue;
+            }
+            if !per_chat.iter().any(|(known, _)| known == chat) {
+                per_chat.push((chat.clone(), *timestamp));
+            }
+        }
+        let mut asks = 0usize;
+        for (chat, timestamp) in per_chat.iter().take(SWEEP_CHATS) {
+            if self.pending_older.contains_key(chat) {
+                continue;
+            }
+            let (anchor_id, anchor_from_me, anchor_ts) =
+                match self.archive.message_after(chat, *timestamp) {
+                    Ok(Some((id, from_me, ts))) => (id, from_me, ts),
+                    _ => (String::new(), false, now),
+                };
+            if self.request_history(chat.clone(), anchor_id, anchor_from_me, anchor_ts, false, true)
+            {
+                asks += 1;
+            }
+        }
+        if !per_chat.is_empty() {
+            log::info!(
+                "view-once sweep: placeholders={} chats={} asks={}",
+                placeholders.len(),
+                per_chat.len(),
+                asks
+            );
+        }
+    }
+
     /// Turns archived view-once media, filed as attachments that could never
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
@@ -4128,6 +4244,87 @@ impl Worker {
     /// stored, so the sender is ignored here: the parent is found by
     /// message id in the chat as given, canonicalised, or in any bot chat,
     /// and the secret is read off its stored raw protobuf.
+    /// The chats a bot-secret lookup searches: the chat as the core named
+    /// it, its canonical form, and every bot chat in the archive (the
+    /// core's chat form need not match the form the parent was filed
+    /// under). Returns the deduped list and the bot-chat count.
+    fn secret_candidate_chats(&self, chat: &str) -> (Vec<String>, usize) {
+        let mut candidates = vec![chat.to_owned(), self.canonical_str(chat)];
+        let mut bot_chats = 0usize;
+        if let Ok(chats) = self.archive.chats() {
+            let bots: Vec<String> = chats
+                .into_iter()
+                .map(|chat| chat.id)
+                .filter(|id| id.ends_with("@bot"))
+                .collect();
+            bot_chats = bots.len();
+            candidates.extend(bots);
+        }
+        candidates.sort();
+        candidates.dedup();
+        (candidates, bot_chats)
+    }
+
+    /// Every own message's secret in the candidate chats, newest first.
+    /// The window covers every own message in the bot chats (capped so a
+    /// huge chat cannot make one ask decode unbounded raws): a bot may
+    /// anchor every reply to one old message, and the fallback walk and
+    /// the core's sweep only reach it if the pool holds it. Ids come
+    /// newest-first from the archive.
+    fn bot_secret_pool(&self, candidates: &[String]) -> BotSecretPool {
+        use std::hash::{Hash, Hasher};
+
+        const POOL_CAP: usize = 1000;
+        let mut pool = BotSecretPool {
+            secrets: Vec::new(),
+            newest_own: None,
+            filed_upper: 0,
+            filed_lower: 0,
+            filed_mixed: 0,
+            filed_nonhex: 0,
+        };
+        for chat in candidates {
+            if let Ok(own) = self.archive.own_message_ids(chat, 5000) {
+                for (index, (id, timestamp)) in own.iter().enumerate() {
+                    if index == 0 {
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        timestamp.hash(&mut hasher);
+                        id.hash(&mut hasher);
+                        let fingerprint = (*timestamp, hasher.finish());
+                        if pool
+                            .newest_own
+                            .is_none_or(|current| fingerprint.0 > current.0)
+                        {
+                            pool.newest_own = Some(fingerprint);
+                        }
+                    }
+                    if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                        pool.filed_nonhex += 1;
+                    } else if id.chars().any(|c| c.is_ascii_uppercase())
+                        && id.chars().any(|c| c.is_ascii_lowercase())
+                    {
+                        pool.filed_mixed += 1;
+                    } else if id.chars().any(|c| c.is_ascii_uppercase()) {
+                        pool.filed_upper += 1;
+                    } else {
+                        pool.filed_lower += 1;
+                    }
+                    if pool.secrets.len() < POOL_CAP
+                        && let Ok(Some(raw)) = self.archive.raw(chat, id)
+                        && let Some(found) = message_secret_from_raw(&raw)
+                            .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+                    {
+                        let fields = wa::Message::decode_from_slice(&raw)
+                            .map(|decoded| debug_set_fields(decoded.get_base_message()))
+                            .unwrap_or_default();
+                        pool.secrets.push((found, fields));
+                    }
+                }
+            }
+        }
+        pool
+    }
+
     fn answer_secret_request(&mut self, request: SecretRequest) {
         use std::hash::{Hash, Hasher};
 
@@ -4167,19 +4364,23 @@ impl Worker {
         self.secret_diag.seen_target_ids.insert(id_hash);
         let distinct_ids = self.secret_diag.seen_target_ids.len();
 
-        let mut candidates = vec![request.chat.clone(), self.canonical_str(&request.chat)];
-        let mut bot_chats = 0usize;
-        if let Ok(chats) = self.archive.chats() {
-            let bots: Vec<String> = chats
-                .into_iter()
-                .map(|chat| chat.id)
-                .filter(|id| id.ends_with("@bot"))
-                .collect();
-            bot_chats = bots.len();
-            candidates.extend(bots);
+        let (candidates, bot_chats) = self.secret_candidate_chats(&request.chat);
+
+        // The core's fallback sweep wants the whole pool, not the one
+        // best guess: hand it every own-message secret of the bot chats,
+        // newest first, and let the GCM tag pick.
+        if request.candidates {
+            let pool = self.bot_secret_pool(&candidates);
+            log::info!(
+                "secret candidates: chat_server={} bot_chats={} n={}",
+                server_of(&request.chat),
+                bot_chats,
+                pool.secrets.len()
+            );
+            let secrets = pool.secrets.into_iter().map(|(secret, _)| secret).collect();
+            let _ = request.reply.send(SecretAnswer::Many(secrets));
+            return;
         }
-        candidates.sort();
-        candidates.dedup();
 
         // The bot may echo the parent id in another case than the phone
         // minted it (hex ids travel in both spellings), so the exact
@@ -4269,57 +4470,15 @@ impl Worker {
         let (mut filed_upper, mut filed_lower, mut filed_mixed, mut filed_nonhex) =
             (0usize, 0usize, 0usize, 0usize);
         if secret.is_none() {
-            // The window covers every own message in the bot chats
-            // (capped so a huge chat cannot make one ask decode
-            // unbounded raws): a bot may anchor every reply to one old
-            // message, and the cycle only reaches it if the pool holds
-            // it. Ids come newest-first from the archive.
-            const POOL_CAP: usize = 1000;
-            let mut pool: Vec<([u8; 32], Vec<&'static str>)> = Vec::new();
-            // Newest own message across the candidate chats, as
-            // (timestamp, id hash); the first id per chat is that chat's
-            // newest, since the list is newest-first.
-            let mut newest_own: Option<(i64, u64)> = None;
-            for chat in &candidates {
-                if let Ok(own) = self.archive.own_message_ids(chat, 5000) {
-                    for (index, (id, timestamp)) in own.iter().enumerate() {
-                        if index == 0 {
-                            let mut hasher =
-                                std::collections::hash_map::DefaultHasher::new();
-                            timestamp.hash(&mut hasher);
-                            id.hash(&mut hasher);
-                            let fingerprint = (*timestamp, hasher.finish());
-                            if newest_own.is_none_or(|current| fingerprint.0 > current.0) {
-                                newest_own = Some(fingerprint);
-                            }
-                        }
-                        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
-                            filed_nonhex += 1;
-                        } else if id.chars().any(|c| c.is_ascii_uppercase())
-                            && id.chars().any(|c| c.is_ascii_lowercase())
-                        {
-                            filed_mixed += 1;
-                        } else if id.chars().any(|c| c.is_ascii_uppercase()) {
-                            filed_upper += 1;
-                        } else {
-                            filed_lower += 1;
-                        }
-                        if pool.len() < POOL_CAP
-                            && let Ok(Some(raw)) = self.archive.raw(chat, id)
-                            && let Some(found) = message_secret_from_raw(&raw)
-                                .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
-                        {
-                            let fields = wa::Message::decode_from_slice(&raw)
-                                .map(|decoded| debug_set_fields(decoded.get_base_message()))
-                                .unwrap_or_default();
-                            pool.push((found, fields));
-                        }
-                    }
-                }
-            }
+            let pool = self.bot_secret_pool(&candidates);
+            filed_upper = pool.filed_upper;
+            filed_lower = pool.filed_lower;
+            filed_mixed = pool.filed_mixed;
+            filed_nonhex = pool.filed_nonhex;
+            let newest_fingerprint = pool.newest_own.map(|(_, fingerprint)| fingerprint);
+            let pool = pool.secrets;
             // A new own message since the last ask restarts the walk, so
             // the first ask after a send offers that send's secret.
-            let newest_fingerprint = newest_own.map(|(_, fingerprint)| fingerprint);
             if self.secret_diag.last_newest_own.is_some()
                 && self.secret_diag.last_newest_own != newest_fingerprint
             {
@@ -4371,7 +4530,7 @@ impl Worker {
             filed_nonhex,
             secret.is_some()
         );
-        let _ = request.reply.send(secret);
+        let _ = request.reply.send(SecretAnswer::One(secret));
     }
 
     /// The archive id of the chat a message belongs in. A contact's message
@@ -4970,6 +5129,7 @@ impl Worker {
                 self.remember_identity(pn, lid, name);
                 self.drop_own_chat_calls();
                 self.set_status(LinkStatus::Connected);
+                self.sweep_view_once_placeholders();
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -6862,15 +7022,22 @@ impl Worker {
         if from_me {
             self.settle_early_receipts(&chat, &id);
         }
-        if unavailable == wa_events::UnavailableType::ViewOnce
-            && !self.pending_older.contains_key(&chat)
-        {
+        if unavailable == wa_events::UnavailableType::ViewOnce {
             // The fanout carried no keys, but the phone's history holds
             // the full message; ask for the recent batch so it can
             // replace this placeholder. The PDO resend asks for the
             // message itself; this is the fallback for phones that
             // answer history but not the resend.
-            self.request_history(chat, String::new(), false, crate::util::now(), false, true);
+            if self.pending_older.contains_key(&chat) {
+                log::info!("view-once placeholder filed; history ask skipped (request pending)");
+            } else {
+                let asked =
+                    self.request_history(chat, String::new(), false, crate::util::now(), false, true);
+                log::info!(
+                    "view-once placeholder filed; history ask {}",
+                    if asked { "fired" } else { "not sent (offline)" }
+                );
+            }
         }
     }
 
@@ -6929,6 +7096,20 @@ impl Worker {
         if let Some(existing) = &existing {
             message.content.keep_local_paths(&existing.content);
             keep_live_location_notice(&mut message.content, existing);
+        }
+        // A recovered fanout (the PDO resend answered) replaces the
+        // view-once placeholder filed for the same id; say so, so the
+        // recovery is visible in the log beside the placeholder's.
+        if existing.as_ref().is_some_and(|existing| {
+            matches!(
+                existing.content,
+                Content::PhoneOnly { view_once: true, .. }
+            )
+        }) && matches!(
+            message.content,
+            Content::Image { .. } | Content::Video { .. } | Content::Audio { .. }
+        ) {
+            log::info!("view-once placeholder replaced by recovered media");
         }
         if let Err(error) = self.archive.insert_message(&message, raw.as_deref()) {
             log::warn!("could not store a message: {error}");
@@ -7414,6 +7595,11 @@ impl Worker {
             let mut added = 0;
             let mut repeated = 0;
             let mut removed = 0;
+            // A view-once placeholder the batch filled with media, and
+            // one it repeated still masked: whether the phone serves
+            // the full message to this device at all.
+            let mut view_once_filled = 0usize;
+            let mut view_once_still_masked = 0usize;
             let mut failed = 0;
             let mut secrets = HashMap::new();
             let mut sealed = 0;
@@ -7610,6 +7796,21 @@ impl Worker {
                     } else {
                         added += 1;
                     }
+                    if matches!(
+                        before.as_ref(),
+                        Some(Content::PhoneOnly { view_once: true, .. })
+                    ) {
+                        if matches!(
+                            row.content,
+                            Content::Image { .. }
+                                | Content::Video { .. }
+                                | Content::Audio { .. }
+                        ) {
+                            view_once_filled += 1;
+                        } else if matches!(row.content, Content::PhoneOnly { .. }) {
+                            view_once_still_masked += 1;
+                        }
+                    }
                     if before.as_ref() != Some(&row.content)
                         && (before.as_ref().is_some_and(Content::listable)
                             || row.content.listable())
@@ -7642,6 +7843,11 @@ impl Worker {
             }
             if sealed > 0 {
                 log::info!("history: encrypted edits={sealed}, not opened={unopened}");
+            }
+            if view_once_filled > 0 || view_once_still_masked > 0 {
+                log::info!(
+                    "view-once history: filled={view_once_filled} still_masked={view_once_still_masked}"
+                );
             }
             for reaction in chat.reactions {
                 self.apply_history_reaction(&id, reaction, &secrets);
@@ -16116,6 +16322,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             diagnostics.edit_without_body += usize::from(protocol.edited_message.is_unset());
         }
         diagnostics.edited_wrappers += usize::from(original.edited_message.is_set());
+        diagnostics.view_once_full += usize::from(original.is_view_once());
         diagnostics.encrypted_edits += usize::from(
             base.secret_encrypted_message
                 .as_option()

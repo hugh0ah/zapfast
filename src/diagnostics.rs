@@ -18,7 +18,11 @@ pub fn protocol_summary(message: &str) -> Cow<'static, str> {
         summary
     } else if let Some(summary) = receive_summary(message) {
         summary
+    } else if let Some(summary) = msmsg_sweep_summary(message) {
+        summary
     } else if let Some(summary) = msmsg_summary(message) {
+        summary
+    } else if let Some(summary) = pdo_summary(message) {
         summary
     } else if let Some(summary) = mlow_summary(message) {
         summary
@@ -53,6 +57,121 @@ fn msmsg_summary(message: &str) -> Option<Cow<'static, str>> {
         return None;
     };
     Some(summary.into())
+}
+
+/// The bot-reply fallback sweep: how many candidate secrets the archive
+/// offered, how many opens were tried, and which rank and context forms
+/// opened the reply. Only the numbers and the allowlisted form names are
+/// kept; the upstream line also carries the reply's id.
+fn msmsg_sweep_summary(message: &str) -> Option<Cow<'static, str>> {
+    let rest = &message[message.find("msmsg sweep: candidates=")? + "msmsg sweep: candidates=".len()..];
+    let (candidates, rest) = leading_number(rest)?;
+    let (attempts, rest) = leading_number(rest.strip_prefix(" attempts=")?)?;
+    let (opened, rest) = match rest.strip_prefix(" opened=")? {
+        rest if rest.starts_with("true") => (true, &rest["true".len()..]),
+        rest if rest.starts_with("false") => (false, &rest["false".len()..]),
+        _ => return None,
+    };
+    let (rank, rest) = leading_number(rest.strip_prefix(" rank=")?)?;
+    let (sender_form, rest) = form_after(rest, " sender_form=", &["primary", "alternate", "none"])?;
+    let (msg_id_form, rest) = form_after(rest, " msg_id_form=", &["reply", "edit", "target", "none"])?;
+    let (bot_form, _) = form_after(rest, " bot_form=", &["sender", "chat", "none"])?;
+    Some(if opened {
+        format!(
+            "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), \
+             opened at rank {rank} (sender={sender_form}, msg_id={msg_id_form}, bot={bot_form})"
+        )
+        .into()
+    } else {
+        format!(
+            "bot reply secret sweep: {candidates} candidate(s), {attempts} attempt(s), nothing opened"
+        )
+        .into()
+    })
+}
+
+/// The allowlisted word right after `marker`, and what follows it.
+fn form_after<'a>(
+    text: &'a str,
+    marker: &str,
+    allowed: &[&'static str],
+) -> Option<(&'static str, &'a str)> {
+    let rest = text.strip_prefix(marker)?;
+    allowed
+        .iter()
+        .find_map(|form| rest.strip_prefix(*form).map(|tail| (*form, tail)))
+}
+
+/// Names the phone-resend (PDO) stages for an unavailable message: the
+/// request going out, the phone's answer, and whether the recovered
+/// message was dispatched. The upstream lines carry message ids and
+/// JIDs; only the stage and, where the line has one, its count survive.
+fn pdo_summary(message: &str) -> Option<Cow<'static, str>> {
+    if let Some(rest) = message.strip_prefix("Received PDO placeholder response for message ") {
+        let took = rest.find("(took ")? + "(took ".len();
+        let (ms, tail) = leading_number(&rest[took..])?;
+        return tail
+            .starts_with("ms)")
+            .then(|| format!("phone answered the resend (PDO) request (took {ms} ms)").into());
+    }
+    if let Some(rest) =
+        message.strip_prefix("Sending PDO history sync on-demand request for chat ")
+    {
+        let count = rest.find("(count=")? + "(count=".len();
+        let (count, tail) = leading_number(&rest[count..])?;
+        return tail
+            .starts_with(')')
+            .then(|| format!("history request sent to the phone ({count} messages)").into());
+    }
+    [
+        (
+            "Sending PDO placeholder resend request for message ",
+            "phone resend (PDO) request sent for an unavailable message",
+        ),
+        (
+            "PDO request sent successfully for message ",
+            "phone resend (PDO) request delivered",
+        ),
+        (
+            "Failed to send PDO request for message ",
+            "phone resend (PDO) request could not be sent",
+        ),
+        (
+            "PDO request already sent for message ",
+            "phone resend (PDO) request already outstanding; not asking again",
+        ),
+        (
+            "PDO request already pending for message ",
+            "phone resend (PDO) request already outstanding; not asking again",
+        ),
+        (
+            "PDO response WebMessageInfo missing message content",
+            "phone answered the resend (PDO) request without the message",
+        ),
+        (
+            "PDO placeholder response missing webMessageInfoBytes",
+            "phone answered the resend (PDO) request without the message bytes",
+        ),
+        (
+            "PDO response WebMessageInfo missing key",
+            "phone's resend (PDO) answer could not be read",
+        ),
+        (
+            "Failed to decode WebMessageInfo from PDO response",
+            "phone's resend (PDO) answer could not be read",
+        ),
+        (
+            "Failed to reconstruct MessageInfo from PDO response",
+            "phone's resend (PDO) answer could not be read",
+        ),
+        (
+            "Dispatching PDO-recovered message ",
+            "phone-recovered message dispatched",
+        ),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| message.starts_with(prefix))
+    .map(|(_, summary)| summary.into())
 }
 
 /// Preserve only an allowlisted collection name and a fixed recovery stage.
@@ -669,6 +788,101 @@ mod tests {
                 "{message}",
             );
         }
+    }
+
+    #[test]
+    fn the_bot_reply_sweep_keeps_only_its_counts_and_forms() {
+        assert_eq!(
+            protocol_summary(
+                "[msg:3EB0ABCDEF] msmsg sweep: candidates=187 attempts=23 opened=true rank=5 \
+                 sender_form=alternate msg_id_form=target bot_form=chat"
+            ),
+            "bot reply secret sweep: 187 candidate(s), 23 attempt(s), opened at rank 5 \
+             (sender=alternate, msg_id=target, bot=chat)"
+        );
+        assert_eq!(
+            protocol_summary(
+                "[msg:3EB0ABCDEF] msmsg sweep: candidates=0 attempts=1 opened=false rank=0 \
+                 sender_form=none msg_id_form=none bot_form=none"
+            ),
+            "bot reply secret sweep: 0 candidate(s), 1 attempt(s), nothing opened"
+        );
+        for unknown in [
+            "[msg:3EB0ABCDEF] msmsg sweep: candidates=1 attempts=1 opened=true rank=1 sender_form=12345@s.whatsapp.net msg_id_form=reply bot_form=sender",
+            "[msg:3EB0ABCDEF] msmsg sweep: candidates=many attempts=1 opened=false rank=0 sender_form=none msg_id_form=none bot_form=none",
+            "[msg:3EB0ABCDEF] msmsg sweep: candidates=1 attempts=1 opened=maybe rank=1 sender_form=primary msg_id_form=reply bot_form=sender",
+        ] {
+            assert_eq!(
+                protocol_summary(unknown),
+                "protocol diagnostic (private details omitted)",
+                "{unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_resend_lines_name_their_stage_without_ids() {
+        let cases = [
+            (
+                "Sending PDO placeholder resend request for message 3EB0ABCDEF from 12345@s.whatsapp.net in 12345@s.whatsapp.net to 12345@s.whatsapp.net",
+                "phone resend (PDO) request sent for an unavailable message",
+            ),
+            (
+                "PDO request sent successfully for message 3EB0ABCDEF",
+                "phone resend (PDO) request delivered",
+            ),
+            (
+                "Failed to send PDO request for message 3EB0ABCDEF: timeout",
+                "phone resend (PDO) request could not be sent",
+            ),
+            (
+                "PDO request already sent for message 3EB0ABCDEF from 12345@s.whatsapp.net; not re-requesting",
+                "phone resend (PDO) request already outstanding; not asking again",
+            ),
+            (
+                "PDO request already pending for message 3EB0ABCDEF from 12345@s.whatsapp.net",
+                "phone resend (PDO) request already outstanding; not asking again",
+            ),
+            (
+                "Received PDO placeholder response for message 3EB0ABCDEF (took 812ms)",
+                "phone answered the resend (PDO) request (took 812 ms)",
+            ),
+            (
+                "PDO response WebMessageInfo missing message content",
+                "phone answered the resend (PDO) request without the message",
+            ),
+            (
+                "PDO placeholder response missing webMessageInfoBytes",
+                "phone answered the resend (PDO) request without the message bytes",
+            ),
+            (
+                "PDO response WebMessageInfo missing key",
+                "phone's resend (PDO) answer could not be read",
+            ),
+            (
+                "Failed to decode WebMessageInfo from PDO response: bad bytes",
+                "phone's resend (PDO) answer could not be read",
+            ),
+            (
+                "Failed to reconstruct MessageInfo from PDO response: bad bytes",
+                "phone's resend (PDO) answer could not be read",
+            ),
+            (
+                "Dispatching PDO-recovered message 3EB0ABCDEF from 12345@s.whatsapp.net via phone (request_id=req-1)",
+                "phone-recovered message dispatched",
+            ),
+            (
+                "Sending PDO history sync on-demand request for chat 12345@s.whatsapp.net (count=50) to 12345@s.whatsapp.net",
+                "history request sent to the phone (50 messages)",
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(protocol_summary(message), expected, "{message}");
+        }
+        assert_eq!(
+            protocol_summary("Received PDO placeholder response for message 3EB0ABCDEF (took soon)"),
+            "protocol diagnostic (private details omitted)"
+        );
     }
 
     #[test]
