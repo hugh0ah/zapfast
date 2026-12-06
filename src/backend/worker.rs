@@ -33,7 +33,9 @@ use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::iq::abprops;
+use whatsapp_rust::wacore::msg_secret::OriginalMessageResolver;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::CacheConfig;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
@@ -1199,6 +1201,7 @@ pub async fn run(
         }
     };
     let (wa_sender, wa_events) = mpsc::unbounded_channel();
+    let (secret_sender, mut secret_requests) = mpsc::unbounded_channel::<SecretRequest>();
     let privacy_confirmed = archive
         .meta("chat_privacy_ready_v1")
         .ok()
@@ -1297,6 +1300,7 @@ pub async fn run(
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         wa_sender,
+        secret_sender,
         me_pn: None,
         me_lid: None,
         me_name: None,
@@ -1464,6 +1468,7 @@ pub async fn run(
                 }
             }
             Some(event) = wa_events.recv() => worker.runtime_events(event, &mut wa_events).await,
+            Some(request) = secret_requests.recv() => worker.answer_secret_request(request),
             Some(event) = async {
                 match call_events.as_mut() {
                     Some(events) => events.recv().await.ok(),
@@ -1706,6 +1711,49 @@ struct UiEvents {
     session: u64,
 }
 
+/// One question from the protocol core: the `messageSecret` of a parent
+/// message its own store does not hold under the keys it tried. The worker
+/// answers from the archive's stored raw protobuf, which carries the secret
+/// on every message this device filed.
+struct SecretRequest {
+    chat: String,
+    sender: String,
+    msg_id: String,
+    reply: oneshot::Sender<Option<[u8; 32]>>,
+}
+
+/// Hands the core the parent secret from ZapFast's own message store when
+/// the core's `msg_secrets` lookup misses. Bot replies (msmsg) are keyed by
+/// `<meta>` echoes whose chat/sender identity family need not match the
+/// forms the capture stored, so the core can hold the secret and still not
+/// find it; the archive lookup here ignores the sender entirely and tries
+/// the chat as given, canonicalised, and every bot chat.
+struct ArchiveSecretResolver {
+    requests: mpsc::UnboundedSender<SecretRequest>,
+}
+
+#[whatsapp_rust::async_trait]
+impl OriginalMessageResolver for ArchiveSecretResolver {
+    async fn resolve_msg_secret(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<[u8; 32]> {
+        let (reply, answer) = oneshot::channel();
+        let request = SecretRequest {
+            chat: chat.to_owned(),
+            sender: sender.to_owned(),
+            msg_id: msg_id.to_owned(),
+            reply,
+        };
+        if self.requests.send(request).is_err() {
+            return None;
+        }
+        answer.await.ok().flatten()
+    }
+}
+
 impl wa_events::EventHandler for UiEvents {
     fn handle_event(&self, event: Arc<wa_events::Event>) {
         let event = if matches!(
@@ -1867,6 +1915,9 @@ struct Worker {
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
+    /// Clone handed to the core's secret resolver at bot build time; the
+    /// matching receiver lives in `run`'s select loop.
+    secret_sender: mpsc::UnboundedSender<SecretRequest>,
     me_pn: Option<String>,
     me_lid: Option<String>,
     me_name: Option<String>,
@@ -3541,8 +3592,16 @@ impl Worker {
             }
         };
         let sender = self.wa_sender.clone();
-        let builder = host_owned_presence(Bot::builder().with_backend(store))
-            .with_watched_ab_props([
+        let mut cache_config = CacheConfig::default();
+        cache_config.original_message_resolver = Some(Arc::new(ArchiveSecretResolver {
+            requests: self.secret_sender.clone(),
+        }));
+        let builder = host_owned_presence(
+            Bot::builder()
+                .with_backend(store)
+                .with_cache_config(cache_config),
+        )
+        .with_watched_ab_props([
                 abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE,
                 abprops::web::ENABLE_WEB_CALLING,
                 abprops::web::ENABLE_WEB_GROUP_CALLING,
@@ -3980,6 +4039,91 @@ impl Worker {
             Ok(jid) => self.canonical(&jid),
             Err(_) => id.to_owned(),
         }
+    }
+
+    /// Answer the core's parent-secret question from the archive. The core
+    /// asks with the `<meta>`-echoed chat and sender, whose identity family
+    /// (phone number vs privacy id) need not match what its own capture
+    /// stored, so the sender is ignored here: the parent is found by
+    /// message id in the chat as given, canonicalised, or in any bot chat,
+    /// and the secret is read off its stored raw protobuf.
+    fn answer_secret_request(&self, request: SecretRequest) {
+        let server_of = |jid: &str| {
+            jid.rsplit('@')
+                .next()
+                .filter(|server| !server.is_empty() && *server != jid)
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let mut candidates = vec![request.chat.clone(), self.canonical_str(&request.chat)];
+        let mut bot_chats = 0usize;
+        if let Ok(chats) = self.archive.chats() {
+            let bots: Vec<String> = chats
+                .into_iter()
+                .map(|chat| chat.id)
+                .filter(|id| id.ends_with("@bot"))
+                .collect();
+            bot_chats = bots.len();
+            candidates.extend(bots);
+        }
+        candidates.sort();
+        candidates.dedup();
+        let mut row_found = false;
+        let mut raw_found = false;
+        let mut lookup = |chat: &str| -> Option<[u8; 32]> {
+            if matches!(self.archive.message(chat, &request.msg_id), Ok(Some(_))) {
+                row_found = true;
+            }
+            let raw = self.archive.raw(chat, &request.msg_id).ok().flatten()?;
+            raw_found = true;
+            message_secret_from_raw(&raw)
+                .and_then(|secret| <[u8; 32]>::try_from(secret.as_slice()).ok())
+        };
+        let secret = candidates.iter().find_map(|chat| lookup(chat));
+        // The core's `<meta>` target id and the id this device filed the
+        // parent under can differ (the phone mints one id, the bot echoes
+        // another), so an exact-id miss falls back to every chat: the
+        // parent is ours, in a bot chat, and carries its secret in raw.
+        let secret = secret.or_else(|| {
+            let chats = self.archive.chats().ok()?;
+            chats.iter().find_map(|chat| lookup(&chat.id))
+        });
+        // Last resort: the parent id the bot echoes may match nothing this
+        // device filed (the phone's bot-chat sends are not mirrored under
+        // the id the bot answers to). A live bot reply answers our newest
+        // message in that chat, so its secret is the newest own message's
+        // secret there. A wrong guess only fails the same decrypt an
+        // absent secret would, so this cannot lose a message the exact
+        // lookup would have opened.
+        let mut fallback = false;
+        let secret = secret.or_else(|| {
+            let found = candidates.iter().find_map(|chat| {
+                let recent = self.archive.messages(chat, None, 20).ok()?;
+                recent
+                    .iter()
+                    .filter(|message| message.from_me)
+                    .find_map(|message| {
+                        let raw = self.archive.raw(chat, &message.id).ok().flatten()?;
+                        message_secret_from_raw(&raw)
+                            .and_then(|secret| <[u8; 32]>::try_from(secret.as_slice()).ok())
+                    })
+            });
+            fallback = found.is_some();
+            found
+        });
+        log::info!(
+            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} row_found={} raw_found={} fallback={} found={}",
+            server_of(&request.chat),
+            server_of(&request.sender),
+            bot_chats,
+            candidates.len(),
+            request.msg_id.len(),
+            row_found,
+            raw_found,
+            fallback,
+            secret.is_some()
+        );
+        let _ = request.reply.send(secret);
     }
 
     /// The archive id of the chat a message belongs in. A contact's message
@@ -4730,6 +4874,14 @@ impl Worker {
                 }
             }
             E::UndecryptableMessage(undecryptable) => {
+                if undecryptable.info.source.chat.is_bot() {
+                    log::info!(
+                        target: "zapfast::botdiag",
+                        "bot undecryptable unavailable={:?} mode={:?}",
+                        undecryptable.unavailable_type,
+                        undecryptable.decrypt_fail_mode,
+                    );
+                }
                 self.resolve_lid_chat(&undecryptable.info.source.chat).await;
                 self.ingest_undecryptable(
                     &undecryptable.info,
@@ -5633,6 +5785,19 @@ impl Worker {
         };
         let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
         let base = message.get_base_message();
+        if info.source.chat.is_bot() {
+            let context = base.message_context_info.as_option();
+            let inner_fields = bot_replies::wrapped(base).map(debug_set_fields);
+            log::info!(
+                target: "zapfast::botdiag",
+                "bot ingest from_me={from_me} id_len={} fields={:?} inner={inner_fields:?} ctx_secret={} ctx_botmeta={} classify_none={}",
+                info.id.len(),
+                debug_set_fields(base),
+                context.is_some_and(|c| c.message_secret.is_some()),
+                context.is_some_and(|c| c.bot_metadata.is_set()),
+                classify(message).is_none(),
+            );
+        }
         // Our phone's reaction to a contact's list message names the list,
         // and the message is in the chat with them.
         let chat = if from_me
@@ -13944,6 +14109,58 @@ fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
 /// traffic. Takes the whole message, wrappers included: view-once media
 /// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
 /// shows a placeholder instead of an attachment that cannot be fetched.
+/// Temporary diagnostics for bot chats: which fields a message carries,
+/// names only, never values.
+fn debug_set_fields(base: &wa::Message) -> Vec<&'static str> {
+    macro_rules! fields {
+        ($($name:ident),* $(,)?) => {{
+            let mut set = Vec::new();
+            $( if base.$name.is_set() { set.push(stringify!($name)); } )*
+            set
+        }};
+    }
+    let mut set = fields!(
+        sender_key_distribution_message, image_message, contact_message,
+        location_message, extended_text_message, document_message,
+        audio_message, video_message, protocol_message, contacts_array_message,
+        highly_structured_message, live_location_message, template_message,
+        sticker_message, group_invite_message, template_button_reply_message,
+        product_message, device_sent_message, message_context_info,
+        list_message, view_once_message, order_message, list_response_message,
+        ephemeral_message, buttons_message, buttons_response_message,
+        interactive_message, reaction_message, poll_creation_message,
+        poll_update_message, keep_in_chat_message, document_with_caption_message,
+        request_phone_number_message, view_once_message_v2, enc_reaction_message,
+        edited_message, view_once_message_v2_extension, poll_creation_message_v2,
+        scheduled_call_creation_message, ptv_message, bot_invoke_message,
+        call_log_messsage, message_history_bundle, enc_comment_message,
+        lottie_sticker_message, event_message, enc_event_response_message,
+        comment_message, placeholder_message, secret_encrypted_message,
+        album_message, sticker_pack_message, associated_child_message,
+        rich_response_message, status_notification_message, bot_task_message,
+        message_history_notice, bot_forwarded_message, music_message,
+        audio_sticker_message, instant_image_message, instant_video_message,
+        interactive_response_message, poll_creation_message_v3,
+        poll_creation_message_v4, poll_creation_message_v5,
+        poll_creation_message_v6, question_message, question_reply_message,
+        question_response_message, spoiler_message, conditional_reveal_message,
+        poll_add_option_message, event_invite_message, group_root_key_share,
+        root_secret_distribute_message, status_mention_message,
+        group_status_mention_message, limit_sharing_message,
+        bot_platform_registration_success_message, bot_group_participant_message,
+        pin_in_chat_message, sticker_sync_rmr_message, send_payment_message,
+        request_payment_message, payment_invite_message, invoice_message,
+        decline_payment_request_message, scheduled_call_edit_message,
+        newsletter_admin_invite_message, bcall_message, group_mentioned_message,
+        poll_result_snapshot_message, poll_result_snapshot_message_v3,
+        fast_ratchet_key_sender_key_distribution_message,
+    );
+    if base.conversation.is_some() {
+        set.push("conversation");
+    }
+    set
+}
+
 fn classify(message: &wa::Message) -> Option<Content> {
     let content = classify_base(message.get_base_message())?;
     // Interactive messages travel in the same wrapper, so only media turns
@@ -21968,6 +22185,7 @@ mod receipt_tests {
         let (events, events_rx) = std::sync::mpsc::channel();
         let (commands, inbox) = mpsc::unbounded_channel();
         let (wa_sender, wa_events) = mpsc::unbounded_channel();
+        let (secret_sender, _secret_requests) = mpsc::unbounded_channel();
         // Each worker gets its own directory: tests run in parallel, and one
         // test's cached avatar or download must not answer another's lookup.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -22008,6 +22226,7 @@ mod receipt_tests {
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
             wa_sender,
+            secret_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,
             me_name: None,
