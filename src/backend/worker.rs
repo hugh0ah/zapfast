@@ -3431,6 +3431,25 @@ impl Worker {
         }
     }
 
+    /// The chat id to name in a history request, and its form for the
+    /// log: the privacy-id form for a direct chat whose mapping is
+    /// known (the phone can answer a number-addressed ask with an
+    /// empty batch), else the chat as filed.
+    fn history_wire_chat(&self, chat: &str) -> (String, &'static str) {
+        if ChatKind::from_id(chat) == ChatKind::Direct
+            && let Some(user) = chat.strip_suffix("@s.whatsapp.net")
+            && let Some((lid, _)) = self.lid_to_pn.iter().find(|(_, pn)| *pn == user)
+        {
+            return (format!("{lid}@lid"), "lid");
+        }
+        let form = match ChatKind::from_id(chat) {
+            ChatKind::Group => "group",
+            ChatKind::Broadcast => "broadcast",
+            ChatKind::Direct => "pn",
+        };
+        (chat.to_owned(), form)
+    }
+
     /// Re-asks the phone for the history around view-once placeholders
     /// filed without a raw body. The ask in `ingest_undecryptable` only
     /// fires when the unavailable fanout lands, so a placeholder filed
@@ -3486,13 +3505,21 @@ impl Worker {
                         _ => (String::new(), false, now, "now"),
                     },
                 };
-            if self.request_history(chat.clone(), anchor_id, anchor_from_me, anchor_ts, false, true)
-            {
+            let (wire_chat, wire_form) = self.history_wire_chat(chat);
+            if self.request_history_wire(
+                chat.clone(),
+                &wire_chat,
+                anchor_id,
+                anchor_from_me,
+                anchor_ts,
+                false,
+                true,
+            ) {
                 asks += 1;
                 // The hash lets the batch lines below be matched to this
                 // ask without naming the chat.
                 log::info!(
-                    "view-once ask: chat={:x} anchor={anchor_form}",
+                    "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form}",
                     chat_hash(chat)
                 );
             }
@@ -8241,7 +8268,26 @@ impl Worker {
         explicit: bool,
         background: bool,
     ) -> bool {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+        self.request_history_wire(chat.clone(), &chat, id, from_me, timestamp, explicit, background)
+    }
+
+    /// Like [`Self::request_history`], but the request names `wire_chat`
+    /// on the wire while the pending bookkeeping stays under `chat`. A
+    /// direct chat the phone addresses by privacy id is filed here under
+    /// its phone number; asking the phone for history under the number
+    /// can answer with an empty batch, so the sweep asks under the
+    /// privacy id when the mapping is known.
+    fn request_history_wire(
+        &mut self,
+        chat: ChatId,
+        wire_chat: &str,
+        id: String,
+        from_me: bool,
+        timestamp: i64,
+        explicit: bool,
+        background: bool,
+    ) -> bool {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(wire_chat)) else {
             // Offline requests retry after reconnection; the banner shows state.
             if !background {
                 self.emit(Event::OlderFetched {
