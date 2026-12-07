@@ -18,11 +18,13 @@ jobs:
         with:
           path: zapfast
       # The patched whatsapp-rust this fork builds against (Cargo.toml
-      # carries it as a path patch at ../whatsapp-rust).
+      # carries it as a path patch at ../whatsapp-rust). This variant
+      # (zapfast-parallel/read) checks out the matching whatsapp-rust
+      # branch, which carries the WASA-root-secret msmsg sweep.
       - uses: actions/checkout@v7
         with:
           repository: hugh0ah/whatsapp-rust
-          ref: muse-round7
+          ref: zapfast-parallel/read
           path: whatsapp-rust
       - uses: dtolnay/rust-toolchain@stable
         with:
