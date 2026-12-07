@@ -1345,6 +1345,7 @@ pub async fn run(
         presence_generation: 0,
         channel_list_generation: 0,
         pending_older: HashMap::new(),
+        anchor_resend_fired: false,
         view_once_steps: HashMap::new(),
         view_once_pending: HashMap::new(),
         older_warned: HashSet::new(),
@@ -2097,6 +2098,10 @@ struct Worker {
     channel_list_generation: u64,
     /// Pending phone-history requests by chat.
     pending_older: HashMap<ChatId, OlderRequest>,
+    /// Whether the round-10 bot-anchor resend has fired this process.
+    /// One shot: the phone either serves the invocation or it does not,
+    /// and the library gate already spends the ask for the session.
+    anchor_resend_fired: bool,
     /// Which anchor the view-once sweep tries next per chat: a batch
     /// that comes back empty advances the ladder (incoming-after,
     /// newest, the placeholder itself, oldest), a filled placeholder
@@ -3620,6 +3625,65 @@ impl Worker {
                 log::info!("bot secret seed: history ask fired wire={wire_form}");
             }
         }
+    }
+
+    /// Round 10: on connect, ask the phone to resend the bot-invocation
+    /// protocol message every reply of one bot chat anchors to. The
+    /// invocation is created once, when the chat opens, so a companion
+    /// that linked later never saw it live; its secret is the one the
+    /// msmsg sweeps can never offer. The phone generated that message
+    /// itself, so a PDO `PLACEHOLDER_MESSAGE_RESEND` for its exact key
+    /// can bring it back — and the library captures the secret from a
+    /// PDO-recovered message the same way it does from a live one.
+    /// One shot per process: the library gate already spends the ask for
+    /// the session, and a phone that does not answer is not asked again.
+    /// The anchor below is this account's Muse/Jarvis bot chat; a resend
+    /// for any other chat would need its own id.
+    fn request_bot_anchor_resend(&mut self) {
+        if self.anchor_resend_fired {
+            return;
+        }
+        self.anchor_resend_fired = true;
+        const BOT_CHAT: &str = "1807055946647697@bot";
+        const ANCHOR_ID: &str = "AC6A9A38D197E9EB76D484DE8DE6982C";
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(chat) = Self::jid_of(BOT_CHAT) else {
+            return;
+        };
+        // The invocation is our own message; the sender is our own
+        // identity, LID first like the PDO peer target.
+        let Some(sender) = client.lid().or_else(|| client.pn()) else {
+            log::warn!("bot anchor resend: own identity unknown; not asking");
+            return;
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let info = Arc::new(MessageInfo {
+            id: ANCHOR_ID.into(),
+            source: MessageSource {
+                chat,
+                sender,
+                is_from_me: true,
+                is_group: false,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs_or_now(now_secs),
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            match client.send_pdo_placeholder_resend_request(&info).await {
+                Ok(()) => {
+                    log::info!("bot anchor resend: PDO request sent for {ANCHOR_ID} in {BOT_CHAT}")
+                }
+                Err(error) => {
+                    log::warn!("bot anchor resend: PDO request failed for {ANCHOR_ID}: {error:?}")
+                }
+            }
+        });
     }
 
     /// Turns archived view-once media, filed as attachments that could never
@@ -5308,6 +5372,7 @@ impl Worker {
                 self.set_status(LinkStatus::Connected);
                 self.sweep_view_once_placeholders();
                 self.seed_bot_chat_secrets();
+                self.request_bot_anchor_resend();
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -23150,6 +23215,7 @@ mod receipt_tests {
             presence_generation: 0,
             channel_list_generation: 0,
             pending_older: HashMap::new(),
+            anchor_resend_fired: false,
             view_once_steps: HashMap::new(),
             view_once_pending: HashMap::new(),
             older_warned: HashSet::new(),
