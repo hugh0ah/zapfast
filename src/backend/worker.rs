@@ -3579,6 +3579,49 @@ impl Worker {
         }
     }
 
+    /// On connect, ask the phone for one history batch per bot chat,
+    /// anchored at its newest message. A bot backend anchors every reply
+    /// to one old parent — often a bot-invocation protocol message the
+    /// companion never filed — and the history seed is the only path that
+    /// can learn that parent's secret after the fact: live capture only
+    /// sees messages that arrive after this device linked. One batch per
+    /// chat, backgrounded like the view-once sweep above; the seed stores
+    /// whatever the phone serves, and a phone that serves nothing leaves
+    /// the chat to live capture on the next invocation.
+    fn seed_bot_chat_secrets(&mut self) {
+        let bots: Vec<String> = match self.archive.chats() {
+            Ok(chats) => chats
+                .into_iter()
+                .map(|chat| chat.id)
+                .filter(|id| id.ends_with("@bot"))
+                .collect(),
+            Err(error) => {
+                log::warn!("could not list chats for bot secret seeding: {error}");
+                return;
+            }
+        };
+        for chat in bots {
+            if self.pending_older.contains_key(&chat) {
+                continue;
+            }
+            let Ok(Some((id, from_me, timestamp))) = self.archive.newest_message(&chat) else {
+                continue;
+            };
+            let (wire_chat, wire_form) = self.history_wire_chat(&chat);
+            if self.request_history_wire(
+                chat.clone(),
+                &wire_chat,
+                id,
+                from_me,
+                timestamp,
+                false,
+                true,
+            ) {
+                log::info!("bot secret seed: history ask fired wire={wire_form}");
+            }
+        }
+    }
+
     /// Turns archived view-once media, filed as attachments that could never
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
@@ -5264,6 +5307,7 @@ impl Worker {
                 self.drop_own_chat_calls();
                 self.set_status(LinkStatus::Connected);
                 self.sweep_view_once_placeholders();
+                self.seed_bot_chat_secrets();
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
