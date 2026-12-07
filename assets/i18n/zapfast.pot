@@ -599,6 +599,24 @@ msgstr ""
 msgid "{names} and {last} are recording audio…"
 msgstr ""
 
+#: src/ui/chats.rs:1687 src/ui/conversation.rs:1020
+#, rust-format
+msgid "{name} is typing…"
+msgstr ""
+
+#: src/ui/conversation.rs:1024
+#, rust-format
+msgid "{names} and {last} are typing…"
+msgstr ""
+
+#: src/ui/chats.rs:1692 src/ui/conversation.rs:1053
+msgid "typing…"
+msgstr ""
+
+#: src/ui/conversation.rs:1070 src/ui/info.rs:548
+msgid "online"
+msgstr ""
+
 #: src/ui/conversation.rs:1514
 msgid "You blocked this contact"
 msgstr ""
@@ -3871,3 +3889,915 @@ msgstr ""
 #: src/a11y.rs:362
 msgid "not sent"
 msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "January"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "February"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "March"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "April"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "May"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "June"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "July"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "August"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "September"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "October"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "November"
+msgstr ""
+
+#: src/util.rs
+msgctxt "month in a date"
+msgid "December"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "call"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "event"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "group invite"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "message"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "payment"
+msgstr ""
+
+#: src/model.rs
+msgctxt "unsupported message"
+msgid "product"
+msgstr ""
+
+#: src/blocking.rs
+msgid "Could not change this contact's block. Try again, or use WhatsApp on your phone."
+msgstr ""
+
+#: src/app.rs
+msgid "No longer available on WhatsApp's servers"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Walk the open chat's search results and jump to one"
+msgstr ""
+
+#: src/app.rs
+msgid "AI assistant"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Activities"
+msgstr ""
+
+#: src/model.rs
+msgid "Add 2–12 answers, each with 1–100 characters."
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Add attachments"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Add to contacts"
+msgstr ""
+
+#: src/app.rs
+msgid "Allow ZapFast in System Settings, under Login Items."
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Animals & Nature"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Archive or unarchive the open chat"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Archived chats appear here."
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Attachment {}"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Back (Esc)"
+msgstr ""
+
+#: src/app.rs
+msgid "Back online"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Back to chats"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Back to settings"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Block contact"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Block contact?"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Block {name}? You will no longer receive their direct messages or calls. This keeps your chat history."
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Block"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Bot info"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Cancel reply (Esc)"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Chat style"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Choose All to see every chat."
+msgstr ""
+
+#: src/ui/rail.rs
+msgid "Close settings (Ctrl+,)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Close the window (ZapFast remains in the tray)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Collapse or expand the chat list"
+msgstr ""
+
+#: src/blocking.rs
+msgid "Connect to WhatsApp to block or unblock contacts."
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Contacts"
+msgstr ""
+
+#: src/app.rs
+msgid "Copied"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Copy the message (in the message list)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Copy the selected messages"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Copy"
+msgstr ""
+
+#: src/app.rs
+msgid "Could not add an account: {error}"
+msgstr ""
+
+#: src/app.rs
+msgid "Could not change the login item: {error}"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Could not display this picture. Click to open it."
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Could not load blocked contacts."
+msgstr ""
+
+#: src/opener.rs
+msgid "Could not open {path}: {error}. Open it from its folder instead."
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Cut"
+msgstr ""
+
+#: src/settings.rs
+msgid "Dark"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Default ({})"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Delete the message for everyone (in the message list)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Delete the message for me (in the message list)"
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Discard attachments"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Discard"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Dismiss the current action, close the chat, or return from search, Calls, Starred or Archived"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Download all"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Download card image"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Downloading card image"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Downloading"
+msgstr ""
+
+#: src/model.rs
+msgid "Each answer must be different."
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Edit picture"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Edit the previous message (when the input is empty)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Editing message"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Emoji, GIFs, and stickers"
+msgstr ""
+
+#: src/model.rs
+msgid "Enter a question of up to 255 characters."
+msgstr ""
+
+#: src/app.rs
+msgid "Enter the phone number with its country code, using digits only"
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Export chat"
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Exported files are not encrypted. Locked chats cannot be exported."
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Exporting…"
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Export…"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Failed: {error}"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Flags"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Focus the message input"
+msgstr ""
+
+#: src/settings.rs
+msgid "Follow system"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Food & Drink"
+msgstr ""
+
+#: src/app.rs
+msgid "For safety, open this file yourself from its folder"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Forward the message (in the message list)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Forwarded"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Frequently Used"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Go to the message list"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Go to the replied message (in the message list)"
+msgstr ""
+
+#: src/app.rs
+msgid "Group"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Hide the chat list (Ctrl+B)"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Hide the chat list (⌘B)"
+msgstr ""
+
+#: src/app.rs
+msgid "History is already being requested for this chat"
+msgstr ""
+
+#: src/app.rs
+msgid "History loaded"
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Include downloaded attachments (ZIP)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Interactive message"
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "Join the call?"
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "Join"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Jump to the newest message (when the input is empty)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Keyboard shortcuts (? when not typing)"
+msgstr ""
+
+#: src/settings.rs
+msgid "Light"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Loading messages from your phone…"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Loading older messages from your phone…"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Loading your chats"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Lock ZapFast (with an app lock password)"
+msgstr ""
+
+#: src/app.rs
+msgid "Lock ZapFast"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Lock a chat from its context menu to hide it here."
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Members ({})"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Message menu (in the message list)"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Messages"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "More content in WhatsApp Web or on your phone"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Move through messages (in the message list)"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Mute all channels"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Muted until {}"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Muted"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "New chat (⌘N)"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "New chat or message yourself"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Newest message"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Next card"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "No blocked contacts"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No channels"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No chats yet"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No groups"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No locked chats"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "No messages here yet"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No private chats"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No results"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "No unread chats"
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "No writable chats found"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Not sent"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Nothing archived"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Nothing matches"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Objects"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Only {admins} can send messages"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Open a chat by its position in the chat list"
+msgstr ""
+
+#: src/app.rs
+msgid "Open a chat first"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Open card image"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Paste text, or stage a picture from the clipboard"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Paste"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "People & Body"
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Photo {}"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Pin"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Playback speed {label}"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Playback speed. Right-click for every speed."
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Preparing playback speed"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Previous / next chat"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Previous / next chat, as in WhatsApp"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Previous / next item in the media viewer"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Previous card"
+msgstr ""
+
+#: src/app.rs
+msgid "Quit"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "React to the message (in the message list)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "React with {emoji}"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Receiving history from your phone."
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Record a voice message"
+msgstr ""
+
+#: src/ui/attachment_preview.rs
+msgid "Remove attachment"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "Rename"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Reply to the message (in the message list)"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Replying to {who}"
+msgstr ""
+
+#: src/app.rs
+msgid "Request sent. An admin must approve it before you join."
+msgstr ""
+
+#: src/app.rs
+msgid "Requesting earlier messages from your phone"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Reset zoom"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Retry card image download"
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "Save all messages stored on this computer. Missing history and attachments will not be downloaded."
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Scroll the open chat by a page"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Search chats"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Search the open chat or the settings"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Select all"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Send (Shift+Enter for a new line)"
+msgstr ""
+
+#: src/app.rs
+msgid "Sending GIF…"
+msgstr ""
+
+#: src/app.rs
+msgid "Sending {} files…"
+msgstr ""
+
+#: src/app.rs
+msgid "Sending {} file…"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Set chat wallpaper"
+msgstr ""
+
+#: src/ui/rail.rs
+msgid "Settings (Ctrl+,)"
+msgstr ""
+
+#: src/app.rs
+msgid "Show or hide ZapFast"
+msgstr ""
+
+#: src/ui/rail.rs
+msgid "Show the chat list (Ctrl+B)"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Smileys & Emotion"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Sticker sound"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Stop editing (Esc)"
+msgstr ""
+
+#: src/ui/voice_bar.rs
+msgid "Stop"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Switch to the next linked number"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Symbols"
+msgstr ""
+
+#: src/app.rs
+msgid "The folder is unavailable"
+msgstr ""
+
+#: src/app.rs
+msgid "This attachment is larger than the 64 MiB automatic download limit"
+msgstr ""
+
+#: src/app.rs
+msgid "This device was unlinked from your phone"
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "This link joins a video call. Your microphone and camera turn on as you join."
+msgstr ""
+
+#: src/ui/dialogs.rs
+msgid "This link joins a voice call. Your microphone turns on as you join."
+msgstr ""
+
+#: src/app.rs
+msgid "This link type cannot be opened from ZapFast"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "This message could not be sent, and ZapFast will not retry it. Send it again yourself."
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Top / bottom of the open chat (when the input is empty)"
+msgstr ""
+
+#: src/ui/picker.rs
+msgid "Travel & Places"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Try another name, number, or message text."
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Unblock contact"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Unblock contact?"
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Unblock {name}? You will be able to exchange messages and calls again."
+msgstr ""
+
+#: src/ui/blocking.rs
+msgid "Unblock"
+msgstr ""
+
+#: src/app.rs
+msgid "Unknown"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Unmute all channels"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "Unsupported: {what}"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Use New chat to message a contact or yourself."
+msgstr ""
+
+#: src/ui/voice_bar.rs
+msgid "Voice message playing in {chat}"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "Voice message speed"
+msgstr ""
+
+#: src/model.rs
+msgid "Waiting for this message. Open WhatsApp on your phone"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "Wallpaper preview"
+msgstr ""
+
+#: src/app.rs
+msgid "ZapFast could not display this file"
+msgstr ""
+
+#: src/main.rs
+msgid "ZapFast could not start because the graphics driver does not offer OpenGL 2.1 or newer, which ZapFast needs to draw its window.\n\nInstall the current driver from the maker of the graphics chip (Intel, AMD or NVIDIA). The Microsoft Basic Display Adapter, some virtual machines and some remote desktop sessions offer no usable OpenGL."
+msgstr ""
+
+#: src/main.rs
+msgid "ZapFast could not start."
+msgstr ""
+
+#: src/app.rs
+msgid "ZapFast {} is available"
+msgstr ""
+
+#: src/ui/keys.rs
+msgid "Zoom in / out"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "admins"
+msgstr ""
+
+#: src/model.rs
+msgid "edited message"
+msgstr ""
+
+#: src/ui/chats.rs
+msgid "unread"
+msgstr ""
+
+#: src/notify.rs
+msgid "{chat_name} · {account}"
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "{error} · Click to retry."
+msgstr ""
+
+#: src/ui/conversation.rs
+msgid "{error}. Click to retry."
+msgstr ""
+
+#: src/ui/chat_export.rs
+msgid "{messages} messages, {files} attachments; {missing} unavailable"
+msgstr ""
+
+#: src/notify.rs
+msgid "{sender}: {summary}"
+msgstr ""
+
+#: src/main.rs
+msgid "{summary}\n\nDetails: {details}\n\nThe log may say more: {log}"
+msgstr ""
+
+#: src/ui/info.rs
+msgid "{} group in common"
+msgid_plural "{} groups in common"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/ui/widgets.rs
+msgid "{} unread chat"
+msgid_plural "{} unread chats"
+msgstr[0] ""
+msgstr[1] ""
+
+#: src/ui/chats.rs
+msgid "{} unread message, mentioned you"
+msgid_plural "{} unread messages, mentioned you"
+msgstr[0] ""
+msgstr[1] ""
