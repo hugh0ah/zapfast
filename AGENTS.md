@@ -165,7 +165,7 @@ protocol. These notes are for coding agents and new contributors.
   The versioned archive backfill must preserve downloaded image paths and edits.
   Carousel cards retain independent images and local actions. Download commands
   carry an optional card index, and the archive stores each image path separately.
-  The version-4 backfill preserves those paths when rebuilding derived content.
+  The versioned archive backfill preserves those paths when rebuilding derived content.
   See [compatibility notes](docs/interactive-message-actions.md) for response
   families, source references, and live-test limits.
 - Calls use whatsapp-rust's `voip` feature (`Client::voip()`): signaling,

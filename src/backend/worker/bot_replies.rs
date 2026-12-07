@@ -6,6 +6,12 @@
 //! heart become one text message, code in a WhatsApp monospace block; a reply
 //! with none of them shows as an unsupported message rather than vanishing.
 //!
+//! Current replies often carry no parts at all: their words live only in the
+//! unified body (`unified_response.data`, JSON with `sections`, each section's
+//! `view_model.primitive.text` holding markdown). That layout is read as the
+//! fallback when the parts are empty, so a plain-text answer renders instead
+//! of the placeholder.
+//!
 //! Agents such as Muse wrap their messages in `bot_task_message` and
 //! `bot_forwarded_message` instead. Those wrappers carry an ordinary message
 //! inside, so they are unwrapped the same way; internal traffic inside one
@@ -14,6 +20,7 @@
 use super::*;
 use whatsapp_rust::waproto::whatsapp::AIRichResponseMessage;
 use whatsapp_rust::waproto::whatsapp::AIRichResponseSubMessage;
+use whatsapp_rust::waproto::whatsapp::AIRichResponseUnifiedResponse;
 
 /// What an unreadable reply is called in its placeholder.
 const UNREADABLE: &str = "Meta AI reply";
@@ -52,8 +59,29 @@ pub(super) fn wrapped(base: &wa::Message) -> Option<&wa::Message> {
 
 /// A rich response as the text it reads as.
 pub(super) fn content(reply: &AIRichResponseMessage) -> Content {
-    let parts: Vec<String> = reply.submessages.iter().filter_map(part).collect();
+    let mut parts: Vec<String> = reply.submessages.iter().filter_map(part).collect();
     if parts.is_empty() {
+        parts = unified_texts(reply);
+    }
+    if parts.is_empty() {
+        // Shape only: never log the reply itself.
+        log::debug!(
+            "rich reply unreadable: submessages={} types={:?} unified={} unified_len={} recipient_meta={}",
+            reply.submessages.len(),
+            reply
+                .submessages
+                .iter()
+                .map(|part| part.message_type)
+                .collect::<Vec<_>>(),
+            reply.unified_response.as_option().is_some(),
+            reply
+                .unified_response
+                .as_option()
+                .and_then(|unified| unified.data.as_ref())
+                .map(|data| data.len())
+                .unwrap_or(0),
+            reply.original_recipient_metadata.as_option().is_some(),
+        );
         return Content::Unsupported {
             what: UNREADABLE.to_owned(),
         };
@@ -62,6 +90,63 @@ pub(super) fn content(reply: &AIRichResponseMessage) -> Content {
         text: parts.join("\n\n"),
         preview: None,
     }
+}
+
+/// Text from a rich response's unified body. Each section's
+/// `view_model.primitive.text` holds markdown; the body is JSON, sometimes
+/// base64-encoded. The original-recipient copy is tried only when the main
+/// body yields nothing.
+fn unified_texts(reply: &AIRichResponseMessage) -> Vec<String> {
+    for unified in [
+        reply.unified_response.as_option(),
+        reply.original_recipient_metadata.as_option(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(data) = unified.data.as_deref() else {
+            continue;
+        };
+        let texts = unified_json_texts(data);
+        if !texts.is_empty() {
+            return texts;
+        }
+    }
+    Vec::new()
+}
+
+fn unified_json_texts(data: &[u8]) -> Vec<String> {
+    let value: serde_json::Value = match serde_json::from_slice(data) {
+        Ok(value) => value,
+        Err(_) => {
+            use base64::Engine;
+            let decoded = match base64::engine::general_purpose::STANDARD.decode(data) {
+                Ok(decoded) => decoded,
+                Err(_) => return Vec::new(),
+            };
+            match serde_json::from_slice(&decoded) {
+                Ok(value) => value,
+                Err(_) => return Vec::new(),
+            }
+        }
+    };
+    let mut texts = Vec::new();
+    if let Some(sections) = value
+        .get("sections")
+        .and_then(|sections| sections.as_array())
+    {
+        for section in sections {
+            let text = section
+                .get("view_model")
+                .and_then(|model| model.get("primitive"))
+                .and_then(|primitive| primitive.get("text"))
+                .and_then(|text| text.as_str());
+            if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                texts.push(text.to_owned());
+            }
+        }
+    }
+    texts
 }
 
 fn part(part: &AIRichResponseSubMessage) -> Option<String> {
@@ -205,6 +290,73 @@ mod tests {
             Some(Content::text(
                 "Here you go:\n\n```\nfn main() {}\n```\n\nPlanets\nName | Moons\nMars | 2"
             ))
+        );
+    }
+
+    fn unified(body: &str) -> AIRichResponseUnifiedResponse {
+        let mut proto = AIRichResponseUnifiedResponse::default();
+        proto.data = Some(body.as_bytes().to_vec());
+        proto
+    }
+
+    fn with_rich(rich: AIRichResponseMessage) -> wa::Message {
+        {
+            let mut proto = wa::Message::default();
+            proto.rich_response_message = MessageField::some(rich);
+            // Bot replies carry their bot metadata here.
+            proto.message_context_info = MessageField::some(wa::MessageContextInfo::default());
+            proto
+        }
+    }
+
+    #[test]
+    fn a_unified_only_reply_reads_its_sections_as_text() {
+        let mut rich = AIRichResponseMessage::default();
+        rich.unified_response = MessageField::some(unified(
+            r#"{"response_id":"r1","sections":[{"view_model":{"primitive":{"text":"Hello **there**"}}},{"view_model":{"primitive":{"text":"Second block"}}}]}"#,
+        ));
+        assert_eq!(
+            classify(&with_rich(rich)),
+            Some(Content::text("Hello **there**\n\nSecond block"))
+        );
+    }
+
+    #[test]
+    fn a_base64_unified_reply_reads_as_text() {
+        use base64::Engine;
+        let json = r#"{"response_id":"r2","sections":[{"view_model":{"primitive":{"text":"Encoded answer"}}}]}"#;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(json);
+        let mut rich = AIRichResponseMessage::default();
+        rich.unified_response = MessageField::some(unified(&encoded));
+        assert_eq!(
+            classify(&with_rich(rich)),
+            Some(Content::text("Encoded answer"))
+        );
+    }
+
+    #[test]
+    fn a_unified_reply_without_text_is_a_placeholder() {
+        let mut rich = AIRichResponseMessage::default();
+        rich.unified_response =
+            MessageField::some(unified(r#"{"response_id":"r3","sections":[]}"#));
+        assert_eq!(
+            classify(&with_rich(rich)),
+            Some(Content::Unsupported {
+                what: UNREADABLE.into()
+            })
+        );
+    }
+
+    #[test]
+    fn submessage_parts_win_over_the_unified_body() {
+        let mut rich = AIRichResponseMessage::default();
+        rich.submessages = vec![text("Plain part")];
+        rich.unified_response = MessageField::some(unified(
+            r#"{"sections":[{"view_model":{"primitive":{"text":"Unified part"}}}]}"#,
+        ));
+        assert_eq!(
+            classify(&with_rich(rich)),
+            Some(Content::text("Plain part"))
         );
     }
 

@@ -3338,7 +3338,9 @@ impl Worker {
     }
 
     fn backfill(&mut self) {
-        const VERSION: &str = "4";
+        // Version 5 re-derives rich bot replies: their text now also comes
+        // from the unified body, so replies filed as "Meta AI reply" read.
+        const VERSION: &str = "5";
         if self.archive.meta("derived").ok().flatten().as_deref() == Some(VERSION) {
             return;
         }
@@ -3363,6 +3365,13 @@ impl Worker {
                 continue;
             };
             if matches!(existing.content, Content::Revoked) {
+                continue;
+            }
+            // A phone-only placeholder is decided when the message arrives
+            // (the phone never shares it), not from the raw protobuf: the
+            // raw of a view-once message still holds its media, so
+            // re-deriving would replace the placeholder with it.
+            if matches!(existing.content, Content::PhoneOnly { .. }) {
                 continue;
             }
             // Live edits do not replace the original raw protobuf. Its body and
@@ -24481,7 +24490,7 @@ mod receipt_tests {
         assert!(image.edited);
         assert_eq!(
             worker.archive.meta("derived").unwrap().as_deref(),
-            Some("4")
+            Some("5")
         );
     }
 
