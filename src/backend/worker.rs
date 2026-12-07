@@ -1346,6 +1346,7 @@ pub async fn run(
         channel_list_generation: 0,
         pending_older: HashMap::new(),
         anchor_resend_fired: false,
+        wasa_recovery_fired: false,
         view_once_steps: HashMap::new(),
         view_once_pending: HashMap::new(),
         older_warned: HashSet::new(),
@@ -2102,6 +2103,11 @@ struct Worker {
     /// One shot: the phone either serves the invocation or it does not,
     /// and the library gate already spends the ask for the session.
     anchor_resend_fired: bool,
+    /// Whether the WASA root-secret recovery has fired this process.
+    /// One shot: it forces a RegularHigh snapshot resync for bot chats
+    /// that lack a root secret, then falls back to the bot-invocation
+    /// anchor secret for the Muse chat when the resync delivers nothing.
+    wasa_recovery_fired: bool,
     /// Which anchor the view-once sweep tries next per chat: a batch
     /// that comes back empty advances the ladder (incoming-after,
     /// newest, the placeholder itself, oldest), a filled placeholder
@@ -3614,6 +3620,9 @@ impl Worker {
                 return;
             }
         };
+        // A bot DM only reaches the bot inside the WASA envelope, which
+        // needs the chat's root secret. Recover it alongside the seed.
+        self.recover_wasa_root_secrets(bots.clone());
         for chat in bots {
             if self.pending_older.contains_key(&chat) {
                 continue;
@@ -3634,6 +3643,116 @@ impl Worker {
                 log::info!("bot secret seed: history ask fired wire={wire_form}");
             }
         }
+    }
+
+    /// Recover the WASA root secret for bot chats that lack one.
+    ///
+    /// A DM to a bot only reaches the bot inside the WASA envelope, which
+    /// needs the chat's root secret from the `wasa_root_secret` app-state
+    /// collection. This companion linked before that handler existed, so
+    /// its first full sync dropped the entry and later syncs only fetch
+    /// diffs: the secret never arrived, and every send to the bot goes
+    /// out plain — the server acks it and never delivers it.
+    ///
+    /// One shot per process: force a RegularHigh snapshot resync (the only
+    /// request the server answers with a snapshot), which replays the
+    /// collection including the root-secret entry now that the handler
+    /// exists. If the resync still delivers nothing for the Muse chat,
+    /// fall back to the bot-invocation anchor secret as the root id — the
+    /// anchor's secret bytes are already in the message-secret store —
+    /// and let the next send tell whether the phone provisioned the same
+    /// key there. Both paths log, so a test send is interpretable.
+    /// No message content, JID, or secret bytes ever reach the log.
+    fn recover_wasa_root_secrets(&mut self, bots: Vec<String>) {
+        if self.wasa_recovery_fired {
+            return;
+        }
+        self.wasa_recovery_fired = true;
+        if bots.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let missing_before: Vec<String> = bots
+                .into_iter()
+                .filter(|chat| {
+                    !client
+                        .persistence_manager()
+                        .get_device_snapshot()
+                        .wasa_root_secrets
+                        .contains_key(chat.as_str())
+                })
+                .collect();
+            if missing_before.is_empty() {
+                return;
+            }
+            let n = missing_before.len();
+            log::info!(
+                "wasa: {n} bot chat(s) without a root secret; forcing a RegularHigh snapshot resync to recover it"
+            );
+            match client
+                .resync_app_state(
+                    vec![whatsapp_rust::WAPatchName::RegularHigh],
+                    whatsapp_rust::AppStateResyncMode::Snapshot,
+                )
+                .await
+            {
+                Ok(report) => {
+                    log::info!(
+                        "wasa: RegularHigh snapshot resync done (synced: {}, fatal: {:?}, retryable: {:?})",
+                        report.synced.len(),
+                        report.fatal,
+                        report.retryable
+                    );
+                }
+                Err(error) => {
+                    log::warn!("wasa: RegularHigh snapshot resync failed: {error}");
+                }
+            }
+            let still_missing: Vec<String> = missing_before
+                .into_iter()
+                .filter(|chat| {
+                    !client
+                        .persistence_manager()
+                        .get_device_snapshot()
+                        .wasa_root_secrets
+                        .contains_key(chat.as_str())
+                })
+                .collect();
+            if still_missing.is_empty() {
+                log::info!("wasa: root secret recovered for every bot chat");
+                return;
+            }
+            // The snapshot did not deliver it. Last resort for the Muse
+            // chat: point the root id at the bot-invocation anchor, whose
+            // secret bytes are already stored. If the phone provisioned
+            // the anchor secret as the root secret, the next send goes
+            // out enveloped; if not, it acks-but-never-delivers exactly
+            // as before — same user-visible outcome, no worse.
+            const MUSE_BOT_CHAT: &str = "1807055946647697@bot";
+            const ANCHOR_ID: &str = "AC6A9A38D197E9EB76D484DE8DE6982C";
+            if still_missing.iter().any(|chat| chat == MUSE_BOT_CHAT) {
+                client
+                    .persistence_manager()
+                    .process_command(
+                        whatsapp_rust::store::commands::DeviceCommand::SetWasaRootSecret {
+                            chat: MUSE_BOT_CHAT.to_string(),
+                            root_id: ANCHOR_ID.to_string(),
+                        },
+                    )
+                    .await;
+                log::warn!(
+                    "wasa: snapshot resync delivered no root secret for the Muse bot chat; using the bot-invocation anchor as root id (experimental — the next send to the bot will tell)"
+                );
+            } else {
+                log::warn!(
+                    "wasa: snapshot resync delivered no root secret for {} bot chat(s)",
+                    still_missing.len()
+                );
+            }
+        });
     }
 
     /// Round 10: on connect, ask the phone to resend the bot-invocation
@@ -23244,6 +23363,7 @@ mod receipt_tests {
             channel_list_generation: 0,
             pending_older: HashMap::new(),
             anchor_resend_fired: false,
+            wasa_recovery_fired: false,
             view_once_steps: HashMap::new(),
             view_once_pending: HashMap::new(),
             older_warned: HashSet::new(),
