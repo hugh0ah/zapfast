@@ -10697,6 +10697,19 @@ impl Worker {
                     Some(_) => Delivery::Failed,
                     None => Delivery::Sent,
                 };
+                if let Some(error) = &error {
+                    // The send result otherwise only reaches the UI bubble,
+                    // so a failure leaves no trace in the log. Keep the
+                    // error text: it is the only evidence of why a send
+                    // failed (offline, session, server refusal). Only the
+                    // chat's server is logged, never the full JID: a 1:1
+                    // chat id carries a phone number.
+                    let chat_server = chat.rsplit('@').next().unwrap_or("");
+                    log::warn!(
+                        "send failed: chat_server={chat_server} id_len={} error={error}",
+                        id.len()
+                    );
+                }
                 if error.is_some() {
                     // A failed send is never acked; a retry stores the row again.
                     self.awaiting_ack.remove(&id);
@@ -11323,6 +11336,12 @@ impl Worker {
         unsent: Unsent,
         reason: Refusal,
     ) {
+        // A refusal also only reaches the UI; log it so a send that
+        // never leaves the app (offline, unquotable reply) is visible
+        // in the log with its reason. Only the chat's server is logged,
+        // never the full JID.
+        let chat_server = chat.rsplit('@').next().unwrap_or("");
+        log::warn!("send refused: chat_server={chat_server} reason={reason:?}");
         self.emit(Event::SendRefused {
             chat,
             quoting,

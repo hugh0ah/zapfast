@@ -6196,8 +6196,9 @@ impl App {
                     Ok(path)
                 }
                 Err(error) => {
-                    log::warn!("attachment download failed; details are shown in the bubble");
-                    media.state = MediaState::Failed(download_notice(locale, error));
+                    let notice = download_notice(locale, error);
+                    log::warn!("attachment download failed: {notice}");
+                    media.state = MediaState::Failed(notice);
                     Err(())
                 }
             }
