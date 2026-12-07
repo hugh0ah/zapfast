@@ -212,6 +212,27 @@ fn pdo_summary(message: &str) -> Option<Cow<'static, str>> {
             "Dispatching PDO-recovered message ",
             "phone-recovered message dispatched",
         ),
+        ("PDO anchor capture: stored", "PDO anchor secret captured"),
+        (
+            "PDO anchor capture: no secret on recovered message",
+            "PDO anchor capture: recovered message carried no secret",
+        ),
+        (
+            "PDO anchor capture: wrong secret length",
+            "PDO anchor capture: secret had the wrong length",
+        ),
+        (
+            "PDO anchor capture: skipped by policy",
+            "PDO anchor capture: skipped by policy",
+        ),
+        (
+            "PDO anchor capture: entry not built",
+            "PDO anchor capture: entry not built",
+        ),
+        (
+            "PDO anchor capture: store lookup missed",
+            "PDO anchor capture: stored entry not found on re-read",
+        ),
     ]
     .into_iter()
     .find(|(prefix, _)| message.starts_with(prefix))
@@ -934,6 +955,19 @@ mod tests {
             (
                 "Sending PDO history sync on-demand request for chat 12345@s.whatsapp.net (count=50) to 12345@s.whatsapp.net",
                 "history request sent to the phone (50 messages)",
+            ),
+            ("PDO anchor capture: stored", "PDO anchor secret captured"),
+            (
+                "PDO anchor capture: no secret on recovered message",
+                "PDO anchor capture: recovered message carried no secret",
+            ),
+            (
+                "PDO anchor capture: wrong secret length",
+                "PDO anchor capture: secret had the wrong length",
+            ),
+            (
+                "PDO anchor capture: store lookup missed",
+                "PDO anchor capture: stored entry not found on re-read",
             ),
         ];
         for (message, expected) in cases {
