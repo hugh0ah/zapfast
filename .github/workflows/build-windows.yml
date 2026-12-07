@@ -19,10 +19,12 @@ jobs:
           path: zapfast
       # The patched whatsapp-rust this fork builds against (Cargo.toml
       # carries it as a path patch at ../whatsapp-rust).
+      # Parallel-variant branch (session method): build against this
+      # variant's own whatsapp-rust branch, not muse-round7.
       - uses: actions/checkout@v7
         with:
           repository: hugh0ah/whatsapp-rust
-          ref: muse-round7
+          ref: zapfast-parallel/session
           path: whatsapp-rust
       - uses: dtolnay/rust-toolchain@stable
         with:
