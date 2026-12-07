@@ -20,6 +20,7 @@
 use super::*;
 use whatsapp_rust::waproto::whatsapp::AIRichResponseMessage;
 use whatsapp_rust::waproto::whatsapp::AIRichResponseSubMessage;
+#[cfg(test)]
 use whatsapp_rust::waproto::whatsapp::AIRichResponseUnifiedResponse;
 
 /// What an unreadable reply is called in its placeholder.
