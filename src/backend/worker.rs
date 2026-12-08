@@ -6569,11 +6569,12 @@ impl Worker {
             let inner_fields = bot_replies::wrapped(base).map(debug_set_fields);
             log::info!(
                 target: "zapfast::botdiag",
-                "bot ingest from_me={from_me} id_len={} fields={:?} inner={inner_fields:?} ctx_secret={} ctx_botmeta={} classify_none={}",
+                "bot ingest from_me={from_me} id_len={} fields={:?} inner={inner_fields:?} ctx_secret={} ctx_botmeta={} proto_type={:?} classify_none={}",
                 info.id.len(),
                 debug_set_fields(base),
                 context.is_some_and(|c| c.message_secret.is_some()),
                 context.is_some_and(|c| c.bot_metadata.is_set()),
+                base.protocol_message.as_option().and_then(|p| p.r#type),
                 classify(message).is_none(),
             );
         }
@@ -6692,17 +6693,70 @@ impl Worker {
                         if let Some(existing) = &existing {
                             content.keep_local_paths(&existing.content);
                         }
-                        if let Ok(true) = self
+                        match self
                             .archive
                             .set_edited_content(&chat, &target, &content, &mentions)
                         {
-                            self.emit_message(&chat, &target);
-                            self.emit_chat(&chat);
-                            self.media_changed(
-                                &chat,
-                                existing.as_ref().map(|existing| &existing.content),
-                                Some(&content),
-                            );
+                            Ok(true) => {
+                                self.emit_message(&chat, &target);
+                                self.emit_chat(&chat);
+                                self.media_changed(
+                                    &chat,
+                                    existing.as_ref().map(|existing| &existing.content),
+                                    Some(&content),
+                                );
+                            }
+                            Ok(false) => {
+                                // Bot replies stream in as MESSAGE_EDIT
+                                // stanzas with no earlier bubble to edit:
+                                // the original was never filed (our send
+                                // went out, the bot's first chunk arrived
+                                // as an edit of it). Dropping it loses the
+                                // whole reply, so file the edited body as
+                                // a new bubble under the target instead.
+                                if !from_me {
+                                    log::info!(
+                                        target: "zapfast::botdiag",
+                                        "bot MESSAGE_EDIT for {target} in {chat} has no bubble; filing the edited body as a new message"
+                                    );
+                                    let row = Message {
+                                        id: target.clone(),
+                                        chat: chat.clone(),
+                                        sender: sender.clone(),
+                                        sender_name: push_name.as_ref().map(ToString::to_string),
+                                        from_me: false,
+                                        timestamp: info.timestamp.timestamp(),
+                                        content,
+                                        status: Delivery::None,
+                                        delivered_at: None,
+                                        read_at: None,
+                                        quoted: None,
+                                        reactions: Vec::new(),
+                                        history_order: None,
+                                        edited: true,
+                                        mentions,
+                                        forwarded: forwarded_of(edited.get_base_message()),
+                                        thumbnail: thumbnail_of(edited),
+                                    };
+                                    self.archive_list_message(
+                                        list,
+                                        row,
+                                        Some(message.encode_to_vec()),
+                                        push_name.as_deref(),
+                                        false,
+                                    );
+                                    self.emit_message(&chat, &target);
+                                    self.emit_chat(&chat);
+                                } else {
+                                    log::info!(
+                                        target: "zapfast::botdiag",
+                                        "MESSAGE_EDIT for {target} in {chat} discarded: no bubble to edit"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!("could not apply edit in {chat}: {error}");
+                            }
                         }
                     }
                 }
