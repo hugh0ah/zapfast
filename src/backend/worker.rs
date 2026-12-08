@@ -14629,6 +14629,20 @@ impl Worker {
             Err(error) => self.emit(Event::Error(error.to_string())),
         }
     }
+
+    /// Whether a chat's stored name outranks one rebuilt from contacts: a group's
+    /// subject, or a channel's name from the server. A channel still showing its
+    /// bare id may be renamed. A bot's name from its profile (`bot_names`) sticks
+    /// against a push name, but never against the name saved with the contact:
+    /// the phone's address book outranks the bot's own profile, so a bot saved
+    /// as "Jarvis" stays Jarvis even after its profile says "Muse".
+    fn keeps_its_name(&self, chat: &Chat) -> bool {
+        chat.kind == ChatKind::Group
+            || (chat.is_channel() && chat.name != fallback_name(&chat.id))
+            || (crate::model::is_bot(&chat.id)
+                && !bot_names::needs_bot_name(chat)
+                && self.contact_full_name(&chat.id).is_none())
+    }
 }
 
 // --- free helpers ----------------------------------------------------------
@@ -14867,20 +14881,6 @@ fn fallback_name(id: &str) -> String {
         None if ChatKind::from_id(id) == ChatKind::Group => String::new(),
         None => id.split('@').next().unwrap_or(id).to_owned(),
     }
-}
-
-/// Whether a chat's stored name outranks one rebuilt from contacts: a group's
-/// subject, or a channel's name from the server. A channel still showing its
-/// bare id may be renamed. A bot's name from its profile (`bot_names`) sticks
-/// against a push name, but never against the name saved with the contact:
-/// the phone's address book outranks the bot's own profile, so a bot saved
-/// as "Jarvis" stays Jarvis even after its profile says "Muse".
-fn keeps_its_name(&self, chat: &Chat) -> bool {
-    chat.kind == ChatKind::Group
-        || (chat.is_channel() && chat.name != fallback_name(&chat.id))
-        || (crate::model::is_bot(&chat.id)
-            && !bot_names::needs_bot_name(chat)
-            && self.contact_full_name(&chat.id).is_none())
 }
 
 /// Normalizes WhatsApp timestamps to seconds.
