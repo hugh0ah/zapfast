@@ -2,6 +2,9 @@ name: Build Windows binary
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - zapfast-parallel/jid
 
 permissions:
   contents: read
@@ -22,7 +25,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: hugh0ah/whatsapp-rust
-          ref: muse-round7
+          ref: zapfast-parallel/jid
           path: whatsapp-rust
       - uses: dtolnay/rust-toolchain@stable
         with:
