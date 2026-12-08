@@ -1436,6 +1436,31 @@ impl Content {
         }
     }
 
+    /// Short stable kind token for logs: the content's shape, never its
+    /// body. Used where a batch's answer has to say what the phone
+    /// served for a view-once placeholder without naming the message.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "text",
+            Self::Interactive { .. } => "interactive",
+            Self::Image { .. } => "image",
+            Self::Video { .. } => "video",
+            Self::Audio { .. } => "audio",
+            Self::Document { .. } => "document",
+            Self::Sticker { .. } => "sticker",
+            Self::StickerPack { .. } => "stickerpack",
+            Self::Location { .. } => "location",
+            Self::LiveLocation { .. } => "livelocation",
+            Self::Contact { .. } => "contact",
+            Self::Poll { .. } => "poll",
+            Self::Revoked => "revoked",
+            Self::DisappearingTimer { .. } => "timer",
+            Self::Unsupported { .. } => "unsupported",
+            Self::PhoneOnly { .. } => "phoneonly",
+            Self::Call { .. } => "call",
+        }
+    }
+
     /// Whether [`Self::summary`] starts with a content label such as "Photo"
     /// rather than the message's own text.
     pub fn labelled(&self) -> bool {

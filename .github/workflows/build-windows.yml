@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: hugh0ah/whatsapp-rust
-          ref: muse-round7
+          ref: zapfast-parallel/full
           path: whatsapp-rust
       - uses: dtolnay/rust-toolchain@stable
         with:
