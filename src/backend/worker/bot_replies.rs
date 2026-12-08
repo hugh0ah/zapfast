@@ -322,6 +322,24 @@ mod tests {
         );
     }
 
+    /// A unified-only bot reply keeps accents as UTF-8.
+    ///
+    /// Same round-8 report as `outgoing_text_keeps_accents_as_utf8`:
+    /// the bot chat is where the mojibake was seen, so the reply side
+    /// is pinned too. The unified body is JSON, parsed strict UTF-8
+    /// by serde_json, and the section text reaches the bubble unchanged.
+    #[test]
+    fn a_unified_reply_keeps_accents_as_utf8() {
+        let mut rich = AIRichResponseMessage::default();
+        rich.unified_response = MessageField::some(unified(
+            r#"{"response_id":"r4","sections":[{"view_model":{"primitive":{"text":"Probando la conexión: niño, pingüino"}}}]}"#,
+        ));
+        assert_eq!(
+            classify(&with_rich(rich)),
+            Some(Content::text("Probando la conexión: niño, pingüino"))
+        );
+    }
+
     #[test]
     fn a_base64_unified_reply_reads_as_text() {
         use base64::Engine;
