@@ -1360,6 +1360,7 @@ pub async fn run(
         wasa_recovery_fired: false,
         view_once_steps: HashMap::new(),
         view_once_pending: HashMap::new(),
+        view_once_waiting: HashMap::new(),
         view_once_exhausted: HashSet::new(),
         view_once_empty_batches: HashMap::new(),
         older_warned: HashSet::new(),
@@ -2143,6 +2144,14 @@ struct Worker {
     /// is chasing (id, timestamp, from_me), so the answering batch can
     /// advance the ladder and re-ask at once.
     view_once_pending: HashMap<ChatId, (String, i64, bool)>,
+    /// Chats whose newest view-once placeholder had no history anchor
+    /// when filed: it is the newest message, so no batch can include
+    /// it yet. The next live message in the chat anchors the ask at
+    /// once (see `retry_deferred_view_once`); a restart's sweep tries
+    /// again. (id, timestamp, from_me) of the placeholder.
+    /// Session-only; a placeholder the PDO resend already replaced
+    /// clears the wait.
+    view_once_waiting: HashMap<ChatId, (String, i64, bool)>,
     /// Chats whose view-once ladder is spent for this session: both
     /// anchors failed, or the phone served three empty batches in a
     /// row for the chat. The sweep skips them; a restart starts the
@@ -3525,9 +3534,11 @@ impl Worker {
     /// advance, so the ladder tries both. The placeholder itself can
     /// never anchor its own batch — history pages backwards from the
     /// anchor, without it — so a placeholder that is the newest
-    /// message has no anchor at all, and the ladder is spent for this
-    /// session. An empty-id ask is never answered, so every rung names
-    /// a real message.
+    /// message has no anchor at all: the ask waits for the next live
+    /// message in the chat instead of spending the ladder (see
+    /// `retry_deferred_view_once`), and the sweep tries again on the
+    /// next connection. An empty-id ask is never answered, so every
+    /// rung names a real message.
     fn ask_view_once(
         &mut self,
         chat: &ChatId,
@@ -3543,8 +3554,10 @@ impl Worker {
             self.view_once_anchor(chat, ph_id, ph_ts, step)
         else {
             // No anchor can include the placeholder (it is the newest
-            // message): the ladder is spent for this session.
-            self.view_once_exhausted.insert(chat.clone());
+            // message): wait for the next message in the chat rather
+            // than spending the ladder on an ask that cannot work.
+            self.view_once_waiting
+                .insert(chat.clone(), (ph_id.to_owned(), ph_ts, ph_from_me));
             return false;
         };
         let (wire_chat, wire_form) = self.history_wire_chat(chat);
@@ -3630,6 +3643,34 @@ impl Worker {
             chat_hash(chat)
         );
         self.ask_view_once(chat, ph_id, ph_ts, ph_from_me);
+    }
+
+    /// Fires the deferred history ask for a chat whose view-once
+    /// placeholder had no anchor when filed, now that a live message
+    /// landed and can anchor the batch. A no-op unless the chat is
+    /// waiting. A placeholder the PDO resend already replaced clears
+    /// the wait instead of asking for a message that is already here;
+    /// a chat with a request already in flight is left alone.
+    fn retry_deferred_view_once(&mut self, chat: &ChatId) {
+        let Some((ph_id, ph_ts, ph_from_me)) = self.view_once_waiting.get(chat).cloned() else {
+            return;
+        };
+        let still_masked = matches!(
+            self.archive.message(chat, &ph_id),
+            Ok(Some(row))
+                if matches!(row.content, Content::PhoneOnly { view_once: true, .. })
+        );
+        if !still_masked {
+            self.view_once_waiting.remove(chat);
+            return;
+        }
+        if self.pending_older.contains_key(chat) {
+            return;
+        }
+        if self.view_once_anchor(chat, &ph_id, ph_ts, 0).is_some() {
+            self.view_once_waiting.remove(chat);
+            self.ask_view_once(chat, &ph_id, ph_ts, ph_from_me);
+        }
     }
 
     /// Re-asks the phone for the history around view-once placeholders
@@ -7561,8 +7602,10 @@ impl Worker {
             // it. The PDO resend asks for the message itself; this is
             // the fallback for phones that answer history but not the
             // resend. If the placeholder is the newest message, no
-            // anchor can include it: ask nothing and leave the PDO
-            // resend as the only recovery.
+            // anchor can include it yet: the ask waits for the next
+            // message in the chat (see `retry_deferred_view_once`)
+            // instead of being dropped, and the PDO resend stays the
+            // immediate recovery.
             if self.pending_older.contains_key(&chat) {
                 log::info!("view-once placeholder filed; history ask skipped (request pending)");
             } else if let Some((anchor_id, anchor_from_me, anchor_ts, anchor_form)) =
@@ -7587,7 +7630,13 @@ impl Worker {
                     if asked { "fired" } else { "not sent (offline)" }
                 );
             } else {
-                log::info!("view-once placeholder filed; history ask skipped anchor=none");
+                self.view_once_waiting.insert(
+                    chat.clone(),
+                    (id.clone(), info.timestamp.timestamp(), from_me),
+                );
+                log::info!(
+                    "view-once placeholder filed; history ask deferred anchor=none (waiting for the next message)"
+                );
             }
         }
     }
@@ -7661,6 +7710,13 @@ impl Worker {
             Content::Image { .. } | Content::Video { .. } | Content::Audio { .. }
         ) {
             log::info!("view-once placeholder replaced by recovered media");
+            if self
+                .view_once_waiting
+                .get(&chat)
+                .is_some_and(|(ph_id, _, _)| ph_id == &message.id)
+            {
+                self.view_once_waiting.remove(&chat);
+            }
         }
         if let Err(error) = self.archive.insert_message(&message, raw.as_deref()) {
             log::warn!("could not store a message: {error}");
@@ -7745,6 +7801,9 @@ impl Worker {
             self.prefetch.touch();
         }
         self.emit_chat(&chat);
+        // A live message after a view-once placeholder is the anchor
+        // its deferred history ask was waiting for.
+        self.retry_deferred_view_once(&chat);
         if let Some(message) = incoming {
             self.emit(Event::Incoming {
                 chat,
@@ -8426,6 +8485,7 @@ impl Worker {
                 self.view_once_steps.remove(&id);
                 self.view_once_exhausted.remove(&id);
                 self.view_once_empty_batches.remove(&id);
+                self.view_once_waiting.remove(&id);
             }
             // A sweep ask's batch: a fill clears the chat's anchor
             // ladder (above), anything else climbs to the next anchor
@@ -17070,6 +17130,16 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
         });
         diagnostics.rekeyed_edit_snapshots +=
             usize::from(snapshot.is_some_and(|(target, _)| target != id));
+        // An edit snapshot hidden inside a view-once wrapper is not an
+        // edit of the bubble: WhatsApp never lets a view-once message
+        // be edited, so the wrapper protects the original from the
+        // snapshot. Keep the envelope id and the wrapper; the
+        // placeholder is filed below.
+        let snapshot = if original.is_view_once() {
+            None
+        } else {
+            snapshot
+        };
         let (id, message) = snapshot.map_or((id, original), |(target, edited)| {
             (target.to_owned(), edited)
         });
@@ -17110,7 +17180,14 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             {
                 revoked.push(target);
             }
-            continue;
+            // An edit inside a view-once wrapper is not applied: fall
+            // through and file the placeholder below instead of
+            // dropping the entry as an invalid edit.
+            if !(original.is_view_once()
+                && protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT))
+            {
+                continue;
+            }
         }
         let sender = info
             .participant
@@ -17199,13 +17276,35 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             });
             continue;
         }
-        let content = match classify(message) {
-            Some(content) => Some(content),
-            // A placeholder the opened edit replaces.
-            None if sealed.is_some() => Some(Content::Unsupported {
-                what: "edited message".into(),
-            }),
-            None => None,
+        let content = if original.is_view_once()
+            && base.protocol_message.as_option().is_some_and(|protocol| {
+                protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
+            }) {
+            // A view-once wrapper around an edit is not an editable
+            // bubble: file the placeholder, never the edited media
+            // inside it (classify would call the protocol body an
+            // unsupported message).
+            Some(Content::PhoneOnly {
+                view_once: true,
+                live_location: false,
+                once: None,
+            })
+        } else {
+            match classify(message) {
+                Some(content) => Some(content),
+                // A placeholder the opened edit replaces.
+                None if sealed.is_some() => Some(Content::Unsupported {
+                    what: "edited message".into(),
+                }),
+                // A view-once wrapper around anything classify cannot
+                // name is still a view-once message, not a gap.
+                None if original.is_view_once() => Some(Content::PhoneOnly {
+                    view_once: true,
+                    live_location: false,
+                    once: None,
+                }),
+                None => None,
+            }
         };
         let Some(mut content) = content else {
             diagnostics.unclassified += 1;
@@ -21323,8 +21422,9 @@ mod tests {
     /// The anchor ladder never names the placeholder itself: a batch
     /// anchored at it pages backwards from it and can never contain
     /// it. A placeholder that is the newest message has no anchor at
-    /// all, and its chat is spent for the session; a later incoming
-    /// message anchors rung 0, the newest message rung 1.
+    /// all, so its ask waits for the next message instead of spending
+    /// the ladder; a later incoming message anchors rung 0, the newest
+    /// message rung 1.
     #[test]
     fn view_once_ladder_never_anchors_on_the_placeholder() {
         let chat = "200@s.whatsapp.net";
@@ -21334,16 +21434,24 @@ mod tests {
         file_view_once_placeholder(&mut worker, chat, "once", 1_000);
         assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 0), None);
         assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 1), None);
+        // No anchor: the ask waits instead of spending the ladder.
+        assert!(worker.view_once_waiting.contains_key(chat));
         assert!(!worker.ask_view_once(&chat_id, "once", 1_000, false));
-        assert!(worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        assert!(worker.view_once_waiting.contains_key(chat));
         assert!(!worker.view_once_pending.contains_key(chat));
 
         // A later incoming message anchors rung 0; the newest message
         // (the same one) anchors rung 1.
         let (mut worker, _events, _, _) = receipt_tests::worker();
         file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        assert!(worker.view_once_waiting.contains_key(chat));
         let (message, info) = incoming_text(chat, "later", 1_060);
         worker.ingest(&message, &info);
+        // The deferred ask was attempted at once, so the wait is over
+        // even though the offline ask itself went nowhere.
+        assert!(!worker.view_once_waiting.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
         assert_eq!(
             worker.view_once_anchor(&chat_id, "once", 1_000, 0),
             Some(("later".to_owned(), false, 1_060, "incoming"))
@@ -21362,6 +21470,7 @@ mod tests {
         file_view_once_placeholder(&mut worker, chat, "once", 1_000);
         let (message, info) = receipt_tests::sent_elsewhere(chat, "own-later", 1_060);
         worker.ingest(&message, &info);
+        assert!(!worker.view_once_waiting.contains_key(chat));
         assert_eq!(
             worker.view_once_anchor(&chat_id, "once", 1_000, 0),
             Some(("own-later".to_owned(), true, 1_060, "after"))
@@ -21458,6 +21567,146 @@ mod tests {
             assert_eq!(worker.view_once_empty_batches.get(chat), Some(&strikes));
             assert_eq!(worker.view_once_exhausted.contains(chat), strikes == 3);
         }
+    }
+
+    /// Every view-once wrapper form the phone serves — v1, v2 and
+    /// v2-extension, each bare and inside an ephemeral wrapper — unwraps
+    /// to the media it carries, with the download keys intact. The
+    /// download path reads media_key and direct_path off the unwrapped
+    /// message, so a form that did not unwrap would leave a recovered
+    /// photo undownloadable and its media-retry without a key.
+    #[test]
+    fn view_once_wrappers_unwrap_to_media_with_keys() {
+        let wrap = |inner: wa::Message| {
+            let mut proto = wa::message::FutureProofMessage::default();
+            proto.message = MessageField::some(inner);
+            proto
+        };
+        let photo = || {
+            let mut photo = wa::message::ImageMessage::default();
+            photo.mimetype = Some("image/jpeg".into());
+            photo.view_once = Some(true);
+            photo.media_key = Some(vec![7u8; 32]);
+            photo.direct_path = Some("/media/once.enc".into());
+            photo
+        };
+        let clip = || {
+            let mut video = wa::message::VideoMessage::default();
+            video.mimetype = Some("video/mp4".into());
+            video.view_once = Some(true);
+            video.media_key = Some(vec![9u8; 32]);
+            video.direct_path = Some("/media/once-video.enc".into());
+            video
+        };
+        let image = || {
+            let mut proto = wa::Message::default();
+            proto.image_message = MessageField::some(photo());
+            proto
+        };
+        let video = || {
+            let mut proto = wa::Message::default();
+            proto.video_message = MessageField::some(clip());
+            proto
+        };
+        let in_view_once = |inner: wa::Message, form: u8| {
+            let mut outer = wa::Message::default();
+            match form {
+                0 => outer.view_once_message = MessageField::some(wrap(inner)),
+                1 => outer.view_once_message_v2 = MessageField::some(wrap(inner)),
+                _ => outer.view_once_message_v2_extension = MessageField::some(wrap(inner)),
+            }
+            outer
+        };
+        let in_ephemeral = |inner: wa::Message| {
+            let mut outer = wa::Message::default();
+            outer.ephemeral_message = MessageField::some(wrap(inner));
+            outer
+        };
+        for form in [0u8, 1, 2] {
+            for ephemeral in [false, true] {
+                let photo = in_view_once(image(), form);
+                let photo = if ephemeral {
+                    in_ephemeral(photo)
+                } else {
+                    photo
+                };
+                assert!(photo.is_view_once(), "form={form} ephemeral={ephemeral}");
+                assert!(
+                    matches!(classify(&photo), Some(Content::Image { .. })),
+                    "form={form} ephemeral={ephemeral}"
+                );
+                let base = photo.get_base_message();
+                assert_eq!(
+                    base.image_message
+                        .as_option()
+                        .and_then(|media| media.media_key.clone()),
+                    Some(vec![7u8; 32]),
+                    "form={form} ephemeral={ephemeral}"
+                );
+                assert_eq!(
+                    base.image_message
+                        .as_option()
+                        .and_then(|media| media.direct_path.clone()),
+                    Some("/media/once.enc".into()),
+                    "form={form} ephemeral={ephemeral}"
+                );
+                let clip = in_view_once(video(), form);
+                let clip = if ephemeral {
+                    in_ephemeral(clip)
+                } else {
+                    clip
+                };
+                assert!(clip.is_view_once(), "form={form} ephemeral={ephemeral}");
+                assert!(
+                    matches!(classify(&clip), Some(Content::Video { .. })),
+                    "form={form} ephemeral={ephemeral}"
+                );
+                let base = clip.get_base_message();
+                assert_eq!(
+                    base.video_message
+                        .as_option()
+                        .and_then(|media| media.media_key.clone()),
+                    Some(vec![9u8; 32]),
+                    "form={form} ephemeral={ephemeral}"
+                );
+                assert_eq!(
+                    base.video_message
+                        .as_option()
+                        .and_then(|media| media.direct_path.clone()),
+                    Some("/media/once-video.enc".into()),
+                    "form={form} ephemeral={ephemeral}"
+                );
+            }
+        }
+    }
+
+    /// A placeholder filed as the newest message defers its history
+    /// ask; the next live message fires it at once, anchored at that
+    /// message, instead of the ask being dropped.
+    #[tokio::test]
+    async fn view_once_deferred_ask_fires_when_next_message_arrives() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        let client = bot.client();
+        let (mut worker, _events, _commands, _wa) = receipt_tests::worker();
+        worker.client = Some(client.clone());
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        assert!(worker.view_once_waiting.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        let (message, info) = incoming_text(chat, "later", 1_060);
+        worker.ingest(&message, &info);
+        assert!(!worker.view_once_waiting.contains_key(chat));
+        assert_eq!(
+            worker.view_once_pending.get(chat),
+            Some(&("once".to_owned(), 1_000, false))
+        );
+        assert!(worker.pending_older.contains_key(chat));
     }
 
     #[tokio::test]
@@ -23913,6 +24162,7 @@ mod receipt_tests {
             wasa_recovery_fired: false,
             view_once_steps: HashMap::new(),
             view_once_pending: HashMap::new(),
+            view_once_waiting: HashMap::new(),
             view_once_exhausted: HashSet::new(),
             view_once_empty_batches: HashMap::new(),
             older_warned: HashSet::new(),

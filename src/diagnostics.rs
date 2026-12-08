@@ -289,6 +289,14 @@ fn app_state_summary(message: &str) -> Option<Cow<'static, str>> {
 /// that overflows a chat's queue, is redelivered and overflows again, or a
 /// reader left waiting on a stalled worker.
 fn receive_summary(message: &str) -> Option<Cow<'static, str>> {
+    // The library logs the fanout with a per-message `[msg:…]` prefix,
+    // so match on the stable middle: a view-once message that arrived
+    // without its photo, with the phone asked to resend it.
+    if message.contains("Message has <unavailable> child (type: ViewOnce)") {
+        return Some(
+            "view-once message arrived without its photo; asking the phone to resend it".into(),
+        );
+    }
     if let Some(rest) = message.strip_prefix("Resume armed: total=") {
         let (total, rest) = leading_number(rest)?;
         let batch = rest.strip_prefix(", requesting first batch of ")?;
@@ -852,6 +860,42 @@ mod tests {
                 "protocol diagnostic (private details omitted)",
                 "{message}",
             );
+        }
+    }
+
+    #[test]
+    fn view_once_unavailable_and_pdo_lines_keep_only_their_stage() {
+        // The library's fanout line carries a per-message `[msg:…]`
+        // prefix; only its stage survives, never the id.
+        assert_eq!(
+            protocol_summary(
+                "[msg:3EB0ABCDEF] Message has <unavailable> child (type: ViewOnce), requesting from phone via PDO"
+            ),
+            "view-once message arrived without its photo; asking the phone to resend it",
+        );
+        for (message, expected) in [
+            (
+                "Sending PDO placeholder resend request for message 3EB0ABCDEF from 12345@s.whatsapp.net in 200@s.whatsapp.net to 12345@s.whatsapp.net",
+                "phone resend (PDO) request sent for an unavailable message",
+            ),
+            (
+                "PDO request sent successfully for message 3EB0ABCDEF",
+                "phone resend (PDO) request delivered",
+            ),
+            (
+                "Received PDO placeholder response for message 3EB0ABCDEF (took 842ms)",
+                "phone answered the resend (PDO) request (took 842 ms)",
+            ),
+            (
+                "PDO response WebMessageInfo missing message content",
+                "phone answered the resend (PDO) request without the message",
+            ),
+            (
+                "Failed to send PDO request for message 3EB0ABCDEF: gone",
+                "phone resend (PDO) request could not be sent",
+            ),
+        ] {
+            assert_eq!(protocol_summary(message), expected, "{message}");
         }
     }
 
