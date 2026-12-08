@@ -1,0 +1,45 @@
+name: Build Linux binary
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [muse-round7]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev \
+            libpipewire-0.3-dev clang libclang-dev cmake perl
+      - uses: actions/checkout@v7
+        with:
+          path: zapfast
+      # The patched whatsapp-rust this fork builds against (Cargo.toml
+      # carries it as a path patch at ../whatsapp-rust).
+      - uses: actions/checkout@v7
+        with:
+          repository: hugh0ah/whatsapp-rust
+          ref: zapfast-parallel/full
+          path: whatsapp-rust
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: zapfast
+        run: cargo build --locked --release
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zapfast-linux-x86_64
+          path: zapfast/target/release/zapfast
+          if-no-files-found: error

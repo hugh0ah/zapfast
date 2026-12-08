@@ -43,6 +43,8 @@ const LEAVE_STOP: u8 = 30;
 const RETRY_STOP: u8 = 31;
 const TIMER_STOP: u8 = 32;
 const GROUPS_STOP: u8 = 40;
+/// The bot panel's rows, in the order WhatsApp Web lists them.
+const BOT_STOP: u8 = 50;
 
 /// The media view's title, and the overview row that opens it.
 fn media_title(app: &App) -> String {
@@ -232,6 +234,9 @@ struct Shown {
     has_chat: bool,
     group: bool,
     channel: bool,
+    /// An AI bot's chat (Meta AI, Muse…): its panel carries the bot rows
+    /// WhatsApp Web shows for one.
+    bot: bool,
     phone: Option<String>,
     members: usize,
     can_leave: bool,
@@ -272,6 +277,7 @@ impl Shown {
             has_chat,
             group: chat.is_group(),
             channel: chat.is_channel(),
+            bot: crate::model::is_bot(&chat.id),
             phone: chat.phone().map(str::to_owned),
             members: chat.participants.len(),
             can_leave: chat.can_leave(&ours),
@@ -301,6 +307,8 @@ fn overview(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
         crate::i18n::gettext(app.locale, "Group info")
     } else if shown.channel {
         crate::i18n::gettext(app.locale, "Channel info")
+    } else if shown.bot {
+        crate::i18n::gettext(app.locale, "Bot info")
     } else {
         crate::i18n::gettext(app.locale, "Contact info")
     };
@@ -537,7 +545,7 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
         }
         if let Some(presence) = app.presence.get(id) {
             let status = if presence.online {
-                "online".to_owned()
+                crate::i18n::gettext(locale, "online").into_owned()
             } else if let Some(seen) = presence.last_seen {
                 crate::util::last_seen(app.locale, seen)
             } else {
@@ -758,6 +766,10 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
         ui.add_space(8.0);
         media_row(app, ui, id, overlay);
     }
+    if shown.bot {
+        ui.add_space(8.0);
+        bot_rows(app, ui, shown);
+    }
     // Our own details, under either of our ids, share no groups with us.
     if !shown.group && !shown.channel && !app.our_ids().contains(&id) {
         let groups = groups_in_common(app, id);
@@ -803,6 +815,49 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
 }
 
 /// The actions the chat offers, as many per row as fit, centred.
+/// The rows WhatsApp Web lists for an AI bot's chat. The ones backed by
+/// local data work (starred messages, muting); the rest name bot-backend
+/// pages (activity, approvals, scheduled tasks, subscription, chat style)
+/// that no companion protocol exposes, so they stand inert until WhatsApp
+/// offers a way in.
+fn bot_rows(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
+    let locale = app.locale;
+    let id = shown.id.as_str();
+    let inert: [(Icon, &str); 4] = [
+        (Icon::Clock, "Activity"),
+        (Icon::ListChecks, "Approval history"),
+        (Icon::Calendar, "Scheduled tasks"),
+        (Icon::Tag, "Subscription"),
+    ];
+    for (index, (icon, label)) in inert.iter().enumerate() {
+        let label = crate::i18n::gettext(locale, label);
+        nav_row(app, ui, *icon, &label, BOT_STOP + index as u8);
+    }
+    let starred = crate::i18n::gettext(locale, "Starred messages");
+    if nav_row(app, ui, Icon::Star, &starred, BOT_STOP + 4).clicked() {
+        app.actions.push(Action::ToggleStarred);
+        app.actions.push(Action::CloseInfo);
+    }
+    let (mute_icon, mute_label, mute_action) = if shown.muted {
+        (
+            Icon::Bell,
+            crate::i18n::gettext(locale, "Unmute notifications"),
+            Action::SetMuted(id.to_owned(), None),
+        )
+    } else {
+        (
+            Icon::BellOff,
+            crate::i18n::gettext(locale, "Mute notifications"),
+            Action::SetMuted(id.to_owned(), Some(0)),
+        )
+    };
+    if nav_row(app, ui, mute_icon, &mute_label, BOT_STOP + 5).clicked() {
+        app.actions.push(mute_action);
+    }
+    let style = crate::i18n::gettext(locale, "Chat style");
+    nav_row(app, ui, Icon::Settings, &style, BOT_STOP + 6);
+}
+
 fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable: bool) {
     let palette = app.palette;
     let locale = app.locale;

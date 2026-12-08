@@ -33,7 +33,9 @@ use whatsapp_rust::upload::UploadOptions;
 use whatsapp_rust::wacore::download::{DownloadWriter, Downloadable};
 use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::iq::abprops;
+use whatsapp_rust::wacore::msg_secret::OriginalMessageResolver;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::CacheConfig;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
@@ -77,6 +79,7 @@ use crate::model::UploadGate;
 use crate::model::{
     ATTACHMENT_DOWNLOAD_LIMIT, Chat, ChatId, ChatKind, Contact, Content, Delivery, Gif, GifError,
     GifPage, LIVE_LOCATION_LIMIT, LinkPreview, Media, MentionRef, Message, Quoted, Reaction,
+    StickerAudio,
 };
 use crate::paths::AccountDirs;
 use crate::privacy::{self, PrivacyChoice, PrivacyKind};
@@ -1091,6 +1094,17 @@ fn sticker_hash(sha256: Option<&[u8]>, enc_sha256: Option<&[u8]>) -> Option<Stri
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// The content hash of a sticker file: its name when it was saved by hash,
+/// as favorites and pack members are, else the hash of its bytes.
+fn sticker_file_hash(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy();
+    if stem.len() == 64 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(stem.into_owned());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(super::sticker_store::content_hash(&bytes))
+}
+
 /// What a scan does with the commands queued behind it.
 struct BehindASearch {
     /// The newest search typed while the scan ran, dropped when the queue
@@ -1199,6 +1213,7 @@ pub async fn run(
         }
     };
     let (wa_sender, wa_events) = mpsc::unbounded_channel();
+    let (secret_sender, mut secret_requests) = mpsc::unbounded_channel::<SecretRequest>();
     let privacy_confirmed = archive
         .meta("chat_privacy_ready_v1")
         .ok()
@@ -1297,6 +1312,8 @@ pub async fn run(
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         wa_sender,
+        secret_sender,
+        secret_diag: SecretDiag::default(),
         me_pn: None,
         me_lid: None,
         me_name: None,
@@ -1339,6 +1356,12 @@ pub async fn run(
         presence_generation: 0,
         channel_list_generation: 0,
         pending_older: HashMap::new(),
+        anchor_resend_fired: false,
+        wasa_recovery_fired: false,
+        view_once_steps: HashMap::new(),
+        view_once_pending: HashMap::new(),
+        view_once_exhausted: HashSet::new(),
+        view_once_empty_batches: HashMap::new(),
         older_warned: HashSet::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
@@ -1386,6 +1409,7 @@ pub async fn run(
     worker.load_state();
     worker.backfill();
     worker.backfill_lottie_stickers();
+    worker.backfill_audio_stickers();
     worker.backfill_extended_polls();
     worker.backfill_media_albums();
     worker.backfill_video_notes();
@@ -1464,6 +1488,7 @@ pub async fn run(
                 }
             }
             Some(event) = wa_events.recv() => worker.runtime_events(event, &mut wa_events).await,
+            Some(request) = secret_requests.recv() => worker.answer_secret_request(request),
             Some(event) = async {
                 match call_events.as_mut() {
                     Some(events) => events.recv().await.ok(),
@@ -1706,6 +1731,127 @@ struct UiEvents {
     session: u64,
 }
 
+/// One question from the protocol core: the `messageSecret` of a parent
+/// message its own store does not hold under the keys it tried. The worker
+/// answers from the archive's stored raw protobuf, which carries the secret
+/// on every message this device filed.
+struct SecretRequest {
+    chat: String,
+    sender: String,
+    msg_id: String,
+    /// The core's fallback sweep asks for every candidate secret the
+    /// archive holds for the chat instead of the one best guess.
+    candidates: bool,
+    reply: oneshot::Sender<SecretAnswer>,
+}
+
+/// The worker's answer to a [`SecretRequest`]: the one secret the exact
+/// lookup or the fallback walk settled on, or the whole candidate pool
+/// for the core's sweep.
+enum SecretAnswer {
+    One(Option<[u8; 32]>),
+    Many(Vec<[u8; 32]>),
+}
+
+/// A stable hash of a chat id for log correlation: lets an ask and the
+/// batch that answers it be matched without naming the chat.
+fn chat_hash(chat: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    chat.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The own-message secrets of the bot chats, newest first, with the
+/// structural facts the resolver log carries beside them: the newest own
+/// message's fingerprint (so the fallback walk can restart when a send
+/// lands) and the case classes of the filed ids (a bot echoing another
+/// spelling than the phone minted shows there).
+struct BotSecretPool {
+    secrets: Vec<([u8; 32], Vec<&'static str>)>,
+    newest_own: Option<(i64, u64)>,
+    filed_upper: usize,
+    filed_lower: usize,
+    filed_mixed: usize,
+    filed_nonhex: usize,
+}
+
+/// Session state for [`Worker::answer_secret_request`]: hashed target ids
+/// the core has already asked about, and how many fallback secrets each
+/// has been offered. Hashes only, so the structural log never carries an
+/// identifier.
+#[derive(Default)]
+struct SecretDiag {
+    seen_target_ids: HashSet<u64>,
+    last_target_id: Option<u64>,
+    fallback_attempts: HashMap<u64, usize>,
+    /// Fingerprint (hash of timestamp + id) of the newest own message in
+    /// the bot chats at the last fallback ask. When it changes, a new own
+    /// message has been sent since, so the fallback cycle restarts: the
+    /// first ask after a send must offer that send's secret, not whatever
+    /// rank the replay traffic had walked the counter to.
+    last_newest_own: Option<u64>,
+}
+
+/// Hands the core the parent secret from ZapFast's own message store when
+/// the core's `msg_secrets` lookup misses. Bot replies (msmsg) are keyed by
+/// `<meta>` echoes whose chat/sender identity family need not match the
+/// forms the capture stored, so the core can hold the secret and still not
+/// find it; the archive lookup here ignores the sender entirely and tries
+/// the chat as given, canonicalised, and every bot chat.
+struct ArchiveSecretResolver {
+    requests: mpsc::UnboundedSender<SecretRequest>,
+}
+
+#[whatsapp_rust::async_trait]
+impl OriginalMessageResolver for ArchiveSecretResolver {
+    async fn resolve_msg_secret(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Option<[u8; 32]> {
+        let (reply, answer) = oneshot::channel();
+        let request = SecretRequest {
+            chat: chat.to_owned(),
+            sender: sender.to_owned(),
+            msg_id: msg_id.to_owned(),
+            candidates: false,
+            reply,
+        };
+        if self.requests.send(request).is_err() {
+            return None;
+        }
+        match answer.await {
+            Ok(SecretAnswer::One(secret)) => secret,
+            _ => None,
+        }
+    }
+
+    async fn resolve_msg_secret_candidates(
+        &self,
+        chat: &str,
+        sender: &str,
+        msg_id: &str,
+    ) -> Vec<[u8; 32]> {
+        let (reply, answer) = oneshot::channel();
+        let request = SecretRequest {
+            chat: chat.to_owned(),
+            sender: sender.to_owned(),
+            msg_id: msg_id.to_owned(),
+            candidates: true,
+            reply,
+        };
+        if self.requests.send(request).is_err() {
+            return Vec::new();
+        }
+        match answer.await {
+            Ok(SecretAnswer::Many(secrets)) => secrets,
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl wa_events::EventHandler for UiEvents {
     fn handle_event(&self, event: Arc<wa_events::Event>) {
         let event = if matches!(
@@ -1877,6 +2023,12 @@ struct Worker {
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
+    /// Clone handed to the core's secret resolver at bot build time; the
+    /// matching receiver lives in `run`'s select loop.
+    secret_sender: mpsc::UnboundedSender<SecretRequest>,
+    /// Bot-reply secret resolution state (hashed target ids, fallback
+    /// attempt counters); see [`SecretDiag`].
+    secret_diag: SecretDiag,
     me_pn: Option<String>,
     me_lid: Option<String>,
     me_name: Option<String>,
@@ -1970,6 +2122,36 @@ struct Worker {
     channel_list_generation: u64,
     /// Pending phone-history requests by chat.
     pending_older: HashMap<ChatId, OlderRequest>,
+    /// Whether the round-10 bot-anchor resend has fired this process.
+    /// One shot: the phone either serves the invocation or it does not,
+    /// and the library gate already spends the ask for the session.
+    anchor_resend_fired: bool,
+    /// Whether the WASA root-secret recovery has fired this process.
+    /// One shot: it forces a RegularHigh snapshot resync for bot chats
+    /// that lack a root secret, then falls back to the bot-invocation
+    /// anchor secret for the Muse chat when the resync delivers nothing.
+    wasa_recovery_fired: bool,
+    /// Which anchor the view-once sweep tries next per chat: 0 is the
+    /// first incoming message after the placeholder, 1 the newest
+    /// message. A batch that comes back unfilled advances the ladder,
+    /// a filled placeholder clears it. The placeholder itself (or
+    /// anything older) can never anchor a batch that includes it:
+    /// history pages backwards from the anchor, without it. Session-
+    /// only; a restart starts over.
+    view_once_steps: HashMap<ChatId, u8>,
+    /// Chats with a view-once ask in flight, with the placeholder it
+    /// is chasing (id, timestamp, from_me), so the answering batch can
+    /// advance the ladder and re-ask at once.
+    view_once_pending: HashMap<ChatId, (String, i64, bool)>,
+    /// Chats whose view-once ladder is spent for this session: both
+    /// anchors failed, or the phone served three empty batches in a
+    /// row for the chat. The sweep skips them; a restart starts the
+    /// ladder over, which is the next chance the phone gets.
+    view_once_exhausted: HashSet<ChatId>,
+    /// Consecutive batches that served no entries at all for a chat
+    /// with a view-once ask in flight. A batch that serves anything
+    /// resets it; three in a row exhaust the chat (see above).
+    view_once_empty_batches: HashMap<ChatId, u8>,
     /// Chats already told that the phone did not answer; cleared when the
     /// phone sends that chat's history or the link reconnects.
     older_warned: HashSet<ChatId>,
@@ -2205,6 +2387,9 @@ struct HistoryDiagnostics {
     standalone_pins: usize,
     pin_metadata: usize,
     pin_add_ons: usize,
+    /// Entries whose body is full view-once media (wrapper or flagged
+    /// media): the phone serving these is what fills a placeholder.
+    view_once_full: usize,
 }
 
 struct HistoryPollUpdate {
@@ -3141,8 +3326,62 @@ impl Worker {
         }
     }
 
+    /// Reclassify previously unsupported audio stickers without replaying the
+    /// entire message archive. Raw protobufs retain the media keys.
+    fn backfill_audio_stickers(&mut self) {
+        const KEY: &str = "audio_stickers";
+        if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
+            return;
+        }
+        let rows = match self.archive.unsupported_with_raw() {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("could not read archived audio stickers: {error}");
+                return;
+            }
+        };
+        let mut updated = 0;
+        let mut failed = false;
+        for (chat, id, raw) in rows {
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            if !message.audio_sticker_message.is_set()
+                && !message.get_base_message().audio_sticker_message.is_set()
+            {
+                continue;
+            }
+            let Some(content @ Content::Sticker { .. }) = classify(&message) else {
+                continue;
+            };
+            let Some(old) = self.archive.message(&chat, &id).ok().flatten() else {
+                continue;
+            };
+            if old.edited {
+                continue;
+            }
+            match self.archive.set_content(&chat, &id, &content, false) {
+                Ok(true) => updated += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("could not reclassify archived audio sticker: {error}");
+                    failed = true;
+                }
+            }
+        }
+        if !failed && let Err(error) = self.archive.set_meta(KEY, "1") {
+            log::warn!("could not mark audio sticker archive migration complete: {error}");
+        }
+        if updated > 0 {
+            log::info!("reclassified {updated} archived audio stickers");
+            self.emit_chats();
+        }
+    }
+
     fn backfill(&mut self) {
-        const VERSION: &str = "4";
+        // Version 5 re-derives rich bot replies: their text now also comes
+        // from the unified body, so replies filed as "Meta AI reply" read.
+        const VERSION: &str = "5";
         if self.archive.meta("derived").ok().flatten().as_deref() == Some(VERSION) {
             return;
         }
@@ -3167,6 +3406,13 @@ impl Worker {
                 continue;
             };
             if matches!(existing.content, Content::Revoked) {
+                continue;
+            }
+            // A phone-only placeholder is decided when the message arrives
+            // (the phone never shares it), not from the raw protobuf: the
+            // raw of a view-once message still holds its media, so
+            // re-deriving would replace the placeholder with it.
+            if matches!(existing.content, Content::PhoneOnly { .. }) {
                 continue;
             }
             // Live edits do not replace the original raw protobuf. Its body and
@@ -3251,39 +3497,458 @@ impl Worker {
         }
     }
 
+    /// The chat id to name in a history request, and its form for the
+    /// log: the privacy-id form for a direct chat whose mapping is
+    /// known (the phone can answer a number-addressed ask with an
+    /// empty batch), else the chat as filed.
+    fn history_wire_chat(&self, chat: &str) -> (String, &'static str) {
+        if ChatKind::from_id(chat) == ChatKind::Direct
+            && let Some(user) = chat.strip_suffix("@s.whatsapp.net")
+            && let Some((lid, _)) = self.lid_to_pn.iter().find(|(_, pn)| *pn == user)
+        {
+            return (format!("{lid}@lid"), "lid");
+        }
+        let form = match ChatKind::from_id(chat) {
+            ChatKind::Group => "group",
+            ChatKind::Broadcast => "broadcast",
+            ChatKind::Direct => "pn",
+        };
+        (chat.to_owned(), form)
+    }
+
+    /// Asks the phone for the history batch that can include a
+    /// view-once placeholder, and climbs the anchor ladder per chat:
+    /// first the incoming message after the placeholder, then the
+    /// newest message. The phone answers some chats' asks with an
+    /// empty batch and serves others in full, under every anchor form
+    /// tried so far; which anchor a chat needs is not knowable in
+    /// advance, so the ladder tries both. The placeholder itself can
+    /// never anchor its own batch — history pages backwards from the
+    /// anchor, without it — so a placeholder that is the newest
+    /// message has no anchor at all, and the ladder is spent for this
+    /// session. An empty-id ask is never answered, so every rung names
+    /// a real message.
+    fn ask_view_once(
+        &mut self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        ph_from_me: bool,
+    ) -> bool {
+        if self.view_once_exhausted.contains(chat) {
+            return false;
+        }
+        let step = self.view_once_steps.get(chat).copied().unwrap_or(0);
+        let Some((anchor_id, anchor_from_me, anchor_ts, anchor_form)) =
+            self.view_once_anchor(chat, ph_id, ph_ts, step)
+        else {
+            // No anchor can include the placeholder (it is the newest
+            // message): the ladder is spent for this session.
+            self.view_once_exhausted.insert(chat.clone());
+            return false;
+        };
+        let (wire_chat, wire_form) = self.history_wire_chat(chat);
+        if !self.request_history_wire(
+            chat.clone(),
+            &wire_chat,
+            anchor_id,
+            anchor_from_me,
+            anchor_ts,
+            false,
+            true,
+        ) {
+            return false;
+        }
+        self.view_once_pending
+            .insert(chat.clone(), (ph_id.to_owned(), ph_ts, ph_from_me));
+        // The hash lets the batch lines be matched to this ask without
+        // naming the chat.
+        log::info!(
+            "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form} step={step}",
+            chat_hash(chat)
+        );
+        true
+    }
+
+    /// The history anchor whose batch can include the placeholder at
+    /// `ph_ts`, for ladder rung `step`: 0 is the first incoming
+    /// message after it (an incoming id is the peer's, minted on
+    /// their phone, so the phone's anchor lookup finds it), falling
+    /// back to any message after it; 1 is the newest message.
+    /// Returns `None` when no anchor can include it — the placeholder
+    /// is the newest message, or the newest message is the placeholder
+    /// itself. Never the placeholder: a batch anchored at it pages
+    /// backwards from it and can never contain it.
+    fn view_once_anchor(
+        &self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        step: u8,
+    ) -> Option<(String, bool, i64, &'static str)> {
+        match step {
+            1 => match self.archive.newest_message(chat) {
+                Ok(Some((id, from_me, ts))) if id != ph_id => {
+                    Some((id, from_me, ts, "newest"))
+                }
+                _ => None,
+            },
+            _ => match self.archive.incoming_message_after(chat, ph_ts) {
+                Ok(Some((id, ts))) => Some((id, false, ts, "incoming")),
+                _ => match self.archive.message_after(chat, ph_ts) {
+                    Ok(Some((id, from_me, ts))) => Some((id, from_me, ts, "after")),
+                    _ => None,
+                },
+            },
+        }
+    }
+
+    /// Advances the chat's anchor ladder after an unfilled batch and
+    /// re-asks at once, unless the ladder is spent: both rungs
+    /// (incoming-after, newest) failed, so the chat is exhausted for
+    /// this session and the next connection's sweep starts over.
+    fn climb_view_once_ladder(
+        &mut self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        ph_from_me: bool,
+    ) {
+        let step = self.view_once_steps.entry(chat.clone()).or_insert(0);
+        if *step >= 1 {
+            self.view_once_exhausted.insert(chat.clone());
+            log::info!(
+                "view-once ladder spent: chat={:x}; not asking again this session",
+                chat_hash(chat)
+            );
+            return;
+        }
+        *step += 1;
+        let step = *step;
+        log::info!(
+            "view-once batch unfilled: chat={:x} next_step={step}",
+            chat_hash(chat)
+        );
+        self.ask_view_once(chat, ph_id, ph_ts, ph_from_me);
+    }
+
+    /// Re-asks the phone for the history around view-once placeholders
+    /// filed without a raw body. The ask in `ingest_undecryptable` only
+    /// fires when the unavailable fanout lands, so a placeholder filed
+    /// before that ask existed — or whose ask the phone left unanswered
+    /// — would stand for ever. Each chat with one gets a background
+    /// history request anchored just after its newest placeholder, so
+    /// the batch before the anchor includes it and the full message
+    /// replaces the placeholder when the phone serves it. Runs on every
+    /// connection; the pending-request guard keeps it to one ask per
+    /// chat at a time, and a replaced placeholder leaves the query. A
+    /// chat whose ladder is spent (both anchors failed, or three empty
+    /// batches in a row) is skipped until a restart starts the ladder
+    /// over, instead of spending the phone's patience on every
+    /// connection.
+    fn sweep_view_once_placeholders(&mut self) {
+        // Media older than this is long gone from the servers, and the
+        // phone's copy with it once viewed; asking only spends the
+        // phone's patience.
+        const SWEEP_AGE_SECS: i64 = 30 * 86_400;
+        // A burst of history asks on connect is what the phone's rate
+        // limit punishes; the newest chats first, the rest next time.
+        const SWEEP_CHATS: usize = 32;
+        let placeholders = match self.archive.view_once_placeholders() {
+            Ok(placeholders) => placeholders,
+            Err(error) => {
+                log::warn!("could not list view-once placeholders: {error}");
+                return;
+            }
+        };
+        let now = crate::util::now();
+        // Newest placeholder per chat (the query is newest-first):
+        // (chat, placeholder id, timestamp, from_me).
+        let mut per_chat: Vec<(ChatId, String, i64, bool)> = Vec::new();
+        for (chat, id, timestamp, from_me) in &placeholders {
+            if now - timestamp > SWEEP_AGE_SECS {
+                continue;
+            }
+            if !per_chat.iter().any(|(known, ..)| known == chat) {
+                per_chat.push((chat.clone(), id.clone(), *timestamp, *from_me));
+            }
+        }
+        let mut asks = 0usize;
+        for (chat, ph_id, timestamp, ph_from_me) in per_chat.iter().take(SWEEP_CHATS) {
+            if self.pending_older.contains_key(chat) {
+                continue;
+            }
+            if self.view_once_exhausted.contains(chat) {
+                continue;
+            }
+            if self.ask_view_once(chat, ph_id, *timestamp, *ph_from_me) {
+                asks += 1;
+            }
+        }
+        if !per_chat.is_empty() {
+            log::info!(
+                "view-once sweep: placeholders={} chats_total={} asks={}",
+                placeholders.len(),
+                per_chat.len(),
+                asks
+            );
+        }
+    }
+
+    /// On connect, ask the phone for one history batch per bot chat,
+    /// anchored at its newest message. A bot backend anchors every reply
+    /// to one old parent — often a bot-invocation protocol message the
+    /// companion never filed — and the history seed is the only path that
+    /// can learn that parent's secret after the fact: live capture only
+    /// sees messages that arrive after this device linked. One batch per
+    /// chat, backgrounded like the view-once sweep above; the seed stores
+    /// whatever the phone serves, and a phone that serves nothing leaves
+    /// the chat to live capture on the next invocation.
+    fn seed_bot_chat_secrets(&mut self) {
+        let bots: Vec<String> = match self.archive.chats() {
+            Ok(chats) => chats
+                .into_iter()
+                .map(|chat| chat.id)
+                .filter(|id| id.ends_with("@bot"))
+                .collect(),
+            Err(error) => {
+                log::warn!("could not list chats for bot secret seeding: {error}");
+                return;
+            }
+        };
+        // A bot DM only reaches the bot inside the WASA envelope, which
+        // needs the chat's root secret. Recover it alongside the seed.
+        self.recover_wasa_root_secrets(bots.clone());
+        for chat in bots {
+            if self.pending_older.contains_key(&chat) {
+                continue;
+            }
+            let Ok(Some((id, from_me, timestamp))) = self.archive.newest_message(&chat) else {
+                continue;
+            };
+            let (wire_chat, wire_form) = self.history_wire_chat(&chat);
+            if self.request_history_wire(
+                chat.clone(),
+                &wire_chat,
+                id,
+                from_me,
+                timestamp,
+                false,
+                true,
+            ) {
+                log::info!("bot secret seed: history ask fired wire={wire_form}");
+            }
+        }
+    }
+
+    /// Recover the WASA root secret for bot chats that lack one.
+    ///
+    /// A DM to a bot only reaches the bot inside the WASA envelope, which
+    /// needs the chat's root secret from the `wasa_root_secret` app-state
+    /// collection. This companion linked before that handler existed, so
+    /// its first full sync dropped the entry and later syncs only fetch
+    /// diffs: the secret never arrived, and every send to the bot goes
+    /// out plain — the server acks it and never delivers it.
+    ///
+    /// One shot per process: force a RegularHigh snapshot resync (the only
+    /// request the server answers with a snapshot), which replays the
+    /// collection including the root-secret entry now that the handler
+    /// exists. If the resync still delivers nothing for the Muse chat,
+    /// fall back to the bot-invocation anchor secret as the root id — the
+    /// anchor's secret bytes are already in the message-secret store —
+    /// and let the next send tell whether the phone provisioned the same
+    /// key there. Both paths log, so a test send is interpretable.
+    /// No message content, JID, or secret bytes ever reach the log.
+    fn recover_wasa_root_secrets(&mut self, bots: Vec<String>) {
+        if self.wasa_recovery_fired {
+            return;
+        }
+        self.wasa_recovery_fired = true;
+        if bots.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let missing_before: Vec<String> = bots
+                .into_iter()
+                .filter(|chat| {
+                    !client
+                        .persistence_manager()
+                        .get_device_snapshot()
+                        .wasa_root_secrets
+                        .contains_key(chat.as_str())
+                })
+                .collect();
+            if missing_before.is_empty() {
+                return;
+            }
+            let n = missing_before.len();
+            log::info!(
+                "wasa: {n} bot chat(s) without a root secret; forcing a RegularHigh snapshot resync to recover it"
+            );
+            match client
+                .resync_app_state(
+                    vec![whatsapp_rust::WAPatchName::RegularHigh],
+                    whatsapp_rust::AppStateResyncMode::Snapshot,
+                )
+                .await
+            {
+                Ok(report) => {
+                    log::info!(
+                        "wasa: RegularHigh snapshot resync done (synced: {}, fatal: {:?}, retryable: {:?})",
+                        report.synced.len(),
+                        report.fatal,
+                        report.retryable
+                    );
+                }
+                Err(error) => {
+                    log::warn!("wasa: RegularHigh snapshot resync failed: {error}");
+                }
+            }
+            let still_missing: Vec<String> = missing_before
+                .into_iter()
+                .filter(|chat| {
+                    !client
+                        .persistence_manager()
+                        .get_device_snapshot()
+                        .wasa_root_secrets
+                        .contains_key(chat.as_str())
+                })
+                .collect();
+            if still_missing.is_empty() {
+                log::info!("wasa: root secret recovered for every bot chat");
+                return;
+            }
+            // The snapshot did not deliver it. Last resort for the Muse
+            // chat: point the root id at the bot-invocation anchor, whose
+            // secret bytes are already stored. If the phone provisioned
+            // the anchor secret as the root secret, the next send goes
+            // out enveloped; if not, it acks-but-never-delivers exactly
+            // as before — same user-visible outcome, no worse.
+            const MUSE_BOT_CHAT: &str = "1807055946647697@bot";
+            const ANCHOR_ID: &str = "AC6A9A38D197E9EB76D484DE8DE6982C";
+            if still_missing.iter().any(|chat| chat == MUSE_BOT_CHAT) {
+                client
+                    .persistence_manager()
+                    .process_command(
+                        whatsapp_rust::store::commands::DeviceCommand::SetWasaRootSecret {
+                            chat: MUSE_BOT_CHAT.to_string(),
+                            root_id: ANCHOR_ID.to_string(),
+                        },
+                    )
+                    .await;
+                log::warn!(
+                    "wasa: snapshot resync delivered no root secret for the Muse bot chat; using the bot-invocation anchor as root id (experimental — the next send to the bot will tell)"
+                );
+            } else {
+                log::warn!(
+                    "wasa: snapshot resync delivered no root secret for {} bot chat(s)",
+                    still_missing.len()
+                );
+            }
+        });
+    }
+
+    /// Round 10: on connect, ask the phone to resend the bot-invocation
+    /// protocol message every reply of one bot chat anchors to. The
+    /// invocation is created once, when the chat opens, so a companion
+    /// that linked later never saw it live; its secret is the one the
+    /// msmsg sweeps can never offer. The phone generated that message
+    /// itself, so a PDO `PLACEHOLDER_MESSAGE_RESEND` for its exact key
+    /// can bring it back — and the library captures the secret from a
+    /// PDO-recovered message the same way it does from a live one.
+    /// One shot per process: the library gate already spends the ask for
+    /// the session, and a phone that does not answer is not asked again.
+    /// The anchor below is this account's Muse/Jarvis bot chat; a resend
+    /// for any other chat would need its own id.
+    fn request_bot_anchor_resend(&mut self) {
+        if self.anchor_resend_fired {
+            return;
+        }
+        self.anchor_resend_fired = true;
+        const BOT_CHAT: &str = "1807055946647697@bot";
+        const ANCHOR_ID: &str = "AC6A9A38D197E9EB76D484DE8DE6982C";
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(chat) = Self::jid_of(BOT_CHAT) else {
+            return;
+        };
+        // The invocation is our own message; the sender is our own
+        // identity, LID first like the PDO peer target.
+        let Some(sender) = client.lid().or_else(|| client.pn()) else {
+            log::warn!("bot anchor resend: own identity unknown; not asking");
+            return;
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let info = Arc::new(MessageInfo {
+            id: ANCHOR_ID.into(),
+            source: MessageSource {
+                chat,
+                sender,
+                is_from_me: true,
+                is_group: false,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs_or_now(now_secs),
+            ..Default::default()
+        });
+        tokio::spawn(async move {
+            match client.send_pdo_placeholder_resend_request(&info).await {
+                Ok(()) => {
+                    log::info!("bot anchor resend: PDO request sent for {ANCHOR_ID} in {BOT_CHAT}")
+                }
+                Err(error) => {
+                    log::warn!("bot anchor resend: PDO request failed for {ANCHOR_ID}: {error:?}")
+                }
+            }
+        });
+    }
+
     /// Turns archived view-once media, filed as attachments that could never
     /// download, into the view-once placeholder. Only rows without a local
     /// file change, and only their content: an edit flag stays as it was.
     fn backfill_view_once(&mut self) {
-        const KEY: &str = "view_once_media";
+        const KEY: &str = "view_once_visible";
         if self.archive.meta(KEY).ok().flatten().as_deref() == Some("1") {
             return;
         }
-        let rows = match self.archive.media_with_raw() {
+        let rows = match self.archive.rows_with_raw() {
             Ok(rows) => rows,
             Err(error) => {
-                log::warn!("could not read archived media: {error}");
+                log::warn!("could not read archived messages: {error}");
                 return;
             }
         };
         let mut updated = 0;
         for (chat, id, raw) in rows {
-            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
-                continue;
-            };
-            let Some(content @ Content::PhoneOnly { .. }) = classify(&message) else {
-                continue;
-            };
             let Ok(Some(existing)) = self.archive.message(&chat, &id) else {
                 continue;
             };
-            if existing
-                .content
-                .media()
-                .is_none_or(|media| media.path.is_some())
-            {
+            if !matches!(
+                existing.content,
+                Content::PhoneOnly {
+                    view_once: true,
+                    ..
+                }
+            ) {
                 continue;
             }
+            let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                continue;
+            };
+            let Some(mut content) = classify(&message) else {
+                continue;
+            };
+            if matches!(content, Content::PhoneOnly { .. }) {
+                continue;
+            }
+            content.keep_local_paths(&existing.content);
             if self
                 .archive
                 .set_content(&chat, &id, &content, existing.edited)
@@ -3294,7 +3959,7 @@ impl Worker {
         }
         let _ = self.archive.set_meta(KEY, "1");
         if updated > 0 {
-            log::info!("marked {updated} archived messages as view once");
+            log::info!("showed {updated} archived view-once messages as media");
             self.emit_chats();
         }
     }
@@ -3551,8 +4216,16 @@ impl Worker {
             }
         };
         let sender = self.wa_sender.clone();
-        let builder = host_owned_presence(Bot::builder().with_backend(store))
-            .with_watched_ab_props([
+        let mut cache_config = CacheConfig::default();
+        cache_config.original_message_resolver = Some(Arc::new(ArchiveSecretResolver {
+            requests: self.secret_sender.clone(),
+        }));
+        let builder = host_owned_presence(
+            Bot::builder()
+                .with_backend(store)
+                .with_cache_config(cache_config),
+        )
+        .with_watched_ab_props([
                 abprops::web::AURA_PINNED_CHATS_BENEFIT_ACTIVE,
                 abprops::web::ENABLE_WEB_CALLING,
                 abprops::web::ENABLE_WEB_GROUP_CALLING,
@@ -3990,6 +4663,339 @@ impl Worker {
             Ok(jid) => self.canonical(&jid),
             Err(_) => id.to_owned(),
         }
+    }
+
+    /// Answer the core's parent-secret question from the archive. The core
+    /// asks with the `<meta>`-echoed chat and sender, whose identity family
+    /// (phone number vs privacy id) need not match what its own capture
+    /// stored, so the sender is ignored here: the parent is found by
+    /// message id in the chat as given, canonicalised, or in any bot chat,
+    /// and the secret is read off its stored raw protobuf.
+    /// The chats a bot-secret lookup searches: the chat as the core named
+    /// it, its canonical form, and every bot chat in the archive (the
+    /// core's chat form need not match the form the parent was filed
+    /// under). Returns the deduped list and the bot-chat count.
+    fn secret_candidate_chats(&self, chat: &str) -> (Vec<String>, usize) {
+        let mut candidates = vec![chat.to_owned(), self.canonical_str(chat)];
+        let mut bot_chats = 0usize;
+        if let Ok(chats) = self.archive.chats() {
+            let bots: Vec<String> = chats
+                .into_iter()
+                .map(|chat| chat.id)
+                .filter(|id| id.ends_with("@bot"))
+                .collect();
+            bot_chats = bots.len();
+            candidates.extend(bots);
+        }
+        candidates.sort();
+        candidates.dedup();
+        (candidates, bot_chats)
+    }
+
+    /// Every own message's secret in the candidate chats, newest first.
+    /// The window covers every own message in the bot chats (capped so a
+    /// huge chat cannot make one ask decode unbounded raws): a bot may
+    /// anchor every reply to one old message, and the fallback walk and
+    /// the core's sweep only reach it if the pool holds it. Ids come
+    /// newest-first from the archive.
+    fn bot_secret_pool(&self, candidates: &[String]) -> BotSecretPool {
+        use std::hash::{Hash, Hasher};
+
+        const POOL_CAP: usize = 1000;
+        let mut pool = BotSecretPool {
+            secrets: Vec::new(),
+            newest_own: None,
+            filed_upper: 0,
+            filed_lower: 0,
+            filed_mixed: 0,
+            filed_nonhex: 0,
+        };
+        for chat in candidates {
+            if let Ok(own) = self.archive.own_message_ids(chat, 5000) {
+                for (index, (id, timestamp)) in own.iter().enumerate() {
+                    if index == 0 {
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        timestamp.hash(&mut hasher);
+                        id.hash(&mut hasher);
+                        let fingerprint = (*timestamp, hasher.finish());
+                        if pool
+                            .newest_own
+                            .is_none_or(|current| fingerprint.0 > current.0)
+                        {
+                            pool.newest_own = Some(fingerprint);
+                        }
+                    }
+                    if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                        pool.filed_nonhex += 1;
+                    } else if id.chars().any(|c| c.is_ascii_uppercase())
+                        && id.chars().any(|c| c.is_ascii_lowercase())
+                    {
+                        pool.filed_mixed += 1;
+                    } else if id.chars().any(|c| c.is_ascii_uppercase()) {
+                        pool.filed_upper += 1;
+                    } else {
+                        pool.filed_lower += 1;
+                    }
+                    if pool.secrets.len() < POOL_CAP
+                        && let Ok(Some(raw)) = self.archive.raw(chat, id)
+                        && let Some(found) = message_secret_from_raw(&raw)
+                            .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+                    {
+                        let fields = wa::Message::decode_from_slice(&raw)
+                            .map(|decoded| debug_set_fields(decoded.get_base_message()))
+                            .unwrap_or_default();
+                        pool.secrets.push((found, fields));
+                    }
+                }
+            }
+        }
+        pool
+    }
+
+    /// Every own message's secret in the whole archive, newest first.
+    /// The core's sweep gets this wider pool: a bot may anchor its
+    /// replies to a parent filed under another chat form than the one
+    /// the lookup named (a split chat, a group invocation), and the
+    /// GCM tag decides which secret is right.
+    fn all_secret_pool(&self) -> Vec<[u8; 32]> {
+        const POOL_CAP: usize = 1000;
+        // Rank by timestamp first, decode only the newest window: the
+        // archive can hold own messages by the thousand.
+        let mut ranked: Vec<(i64, String, String)> = Vec::new();
+        if let Ok(chats) = self.archive.chats() {
+            for chat in chats {
+                if let Ok(own) = self.archive.own_message_ids(&chat.id, 5000) {
+                    ranked.extend(
+                        own.into_iter()
+                            .map(|(id, timestamp)| (timestamp, chat.id.clone(), id)),
+                    );
+                }
+            }
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.truncate(POOL_CAP * 2);
+        let mut secrets: Vec<[u8; 32]> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, chat, id) in ranked {
+            if secrets.len() >= POOL_CAP {
+                break;
+            }
+            if let Ok(Some(raw)) = self.archive.raw(&chat, &id)
+                && let Some(secret) = message_secret_from_raw(&raw)
+                    .and_then(|s| <[u8; 32]>::try_from(s.as_slice()).ok())
+                && seen.insert(secret)
+            {
+                secrets.push(secret);
+            }
+        }
+        secrets
+    }
+
+    fn answer_secret_request(&mut self, request: SecretRequest) {
+        use std::hash::{Hash, Hasher};
+
+        let server_of = |jid: &str| {
+            jid.rsplit('@')
+                .next()
+                .filter(|server| !server.is_empty() && *server != jid)
+                .unwrap_or("?")
+                .to_owned()
+        };
+        // Structural shape of the echoed target id (never the id itself):
+        // its case class, and whether this session has been asked about
+        // it before. A bot echoing ids in another case than the phone
+        // minted them, or keying replies to ids this device never filed,
+        // shows up here without logging any identifier.
+        let id_hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            request.msg_id.hash(&mut hasher);
+            hasher.finish()
+        };
+        let id_case = {
+            let id = &request.msg_id;
+            if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+                "nonhex"
+            } else if id.chars().any(|c| c.is_ascii_uppercase())
+                && id.chars().any(|c| c.is_ascii_lowercase())
+            {
+                "mixed"
+            } else if id.chars().any(|c| c.is_ascii_uppercase()) {
+                "upper"
+            } else {
+                "lower"
+            }
+        };
+        let same_as_prev = self.secret_diag.last_target_id == Some(id_hash);
+        self.secret_diag.last_target_id = Some(id_hash);
+        self.secret_diag.seen_target_ids.insert(id_hash);
+        let distinct_ids = self.secret_diag.seen_target_ids.len();
+
+        let (candidates, bot_chats) = self.secret_candidate_chats(&request.chat);
+
+        // The core's fallback sweep wants the whole pool, not the one
+        // best guess: hand it every own-message secret in the archive,
+        // newest first, and let the GCM tag pick.
+        if request.candidates {
+            let secrets = self.all_secret_pool();
+            log::info!(
+                "secret candidates: chat_server={} bot_chats={} n={}",
+                server_of(&request.chat),
+                bot_chats,
+                secrets.len()
+            );
+            let _ = request.reply.send(SecretAnswer::Many(secrets));
+            return;
+        }
+
+        // The bot may echo the parent id in another case than the phone
+        // minted it (hex ids travel in both spellings), so the exact
+        // lookup tries the id as given, lowercased, and uppercased.
+        let mut id_forms: Vec<(&'static str, String)> = vec![("given", request.msg_id.clone())];
+        let lower = request.msg_id.to_lowercase();
+        if lower != request.msg_id {
+            id_forms.push(("lower", lower));
+        }
+        let upper = request.msg_id.to_uppercase();
+        if upper != request.msg_id {
+            id_forms.push(("upper", upper));
+        }
+
+        let mut row_found = false;
+        let mut raw_found = false;
+        let mut exact_form = "none";
+        let mut secret = None;
+        let lookup = |archive: &Archive,
+                      chat: &str,
+                      id: &str,
+                      row_found: &mut bool,
+                      raw_found: &mut bool|
+         -> Option<[u8; 32]> {
+            if matches!(archive.message(chat, id), Ok(Some(_))) {
+                *row_found = true;
+            }
+            let raw = archive.raw(chat, id).ok().flatten()?;
+            *raw_found = true;
+            message_secret_from_raw(&raw)
+                .and_then(|secret| <[u8; 32]>::try_from(secret.as_slice()).ok())
+        };
+        'exact: for (form, id) in &id_forms {
+            for chat in &candidates {
+                if let Some(found) =
+                    lookup(&self.archive, chat, id, &mut row_found, &mut raw_found)
+                {
+                    exact_form = *form;
+                    secret = Some(found);
+                    break 'exact;
+                }
+            }
+        }
+        // The core's `<meta>` target id and the id this device filed the
+        // parent under can differ (the phone mints one id, the bot echoes
+        // another), so an exact-id miss falls back to every chat: the
+        // parent is ours, in a bot chat, and carries its secret in raw.
+        if secret.is_none()
+            && let Ok(chats) = self.archive.chats()
+        {
+            'sweep: for (form, id) in &id_forms {
+                for chat in &chats {
+                    if let Some(found) =
+                        lookup(&self.archive, &chat.id, id, &mut row_found, &mut raw_found)
+                    {
+                        exact_form = *form;
+                        secret = Some(found);
+                        break 'sweep;
+                    }
+                }
+            }
+        }
+        // Last resort: the parent id the bot echoes may match nothing this
+        // device filed (the phone's bot-chat sends are not mirrored under
+        // the id the bot answers to; one bot echoes a constant id that no
+        // filed message carries). A live bot reply answers a recent own
+        // message in that chat, so the candidates are the own messages'
+        // secrets there, newest first. The core asks once per delivery
+        // and the server replays nacked stanzas, so successive asks for
+        // the same target id walk the candidates: the first ask offers
+        // the newest own secret (the parent of a live reply), later asks
+        // offer older ones (a reply anchored to an earlier message). The
+        // walk restarts whenever the newest own message changes: replay
+        // traffic alone must not spend the early ranks, or a live reply
+        // arriving after a burst of replays would be offered some older
+        // secret and never the one its parent just minted. A wrong guess
+        // only fails the same decrypt an absent secret would, so this
+        // cannot lose a message the exact lookup would have opened.
+        let mut fallback = false;
+        let mut fb_rank = 0usize;
+        let mut fb_candidates = 0usize;
+        let mut fb_reset = false;
+        let mut fb_fields: Vec<&'static str> = Vec::new();
+        // Case classes of the ids this device filed its own bot-chat
+        // messages under, beside the echoed target's class above: a bot
+        // echoing another spelling than the phone minted shows here.
+        let (mut filed_upper, mut filed_lower, mut filed_mixed, mut filed_nonhex) =
+            (0usize, 0usize, 0usize, 0usize);
+        if secret.is_none() {
+            let pool = self.bot_secret_pool(&candidates);
+            filed_upper = pool.filed_upper;
+            filed_lower = pool.filed_lower;
+            filed_mixed = pool.filed_mixed;
+            filed_nonhex = pool.filed_nonhex;
+            let newest_fingerprint = pool.newest_own.map(|(_, fingerprint)| fingerprint);
+            let pool = pool.secrets;
+            // A new own message since the last ask restarts the walk, so
+            // the first ask after a send offers that send's secret.
+            if self.secret_diag.last_newest_own.is_some()
+                && self.secret_diag.last_newest_own != newest_fingerprint
+            {
+                self.secret_diag.fallback_attempts.clear();
+                fb_reset = true;
+            }
+            self.secret_diag.last_newest_own = newest_fingerprint;
+            fb_candidates = pool.len();
+            if !pool.is_empty() {
+                if self.secret_diag.fallback_attempts.len() > 256 {
+                    self.secret_diag.fallback_attempts.clear();
+                }
+                let attempt = self
+                    .secret_diag
+                    .fallback_attempts
+                    .entry(id_hash)
+                    .or_insert(0);
+                let index = *attempt % pool.len();
+                *attempt += 1;
+                fb_rank = index + 1;
+                if let Some((found, fields)) = pool.into_iter().nth(index) {
+                    fb_fields = fields;
+                    fallback = true;
+                    secret = Some(found);
+                }
+            }
+        }
+        log::info!(
+            "secret resolver: chat_server={} sender_server={} bot_chats={} tried={} id_len={} id_case={} distinct_ids={} same_as_prev={} row_found={} raw_found={} exact_form={} fallback={} fb_rank={} fb_candidates={} fb_reset={} fb_fields={:?} filed_cases=upper:{},lower:{},mixed:{},nonhex:{} found={}",
+            server_of(&request.chat),
+            server_of(&request.sender),
+            bot_chats,
+            candidates.len(),
+            request.msg_id.len(),
+            id_case,
+            distinct_ids,
+            same_as_prev,
+            row_found,
+            raw_found,
+            exact_form,
+            fallback,
+            fb_rank,
+            fb_candidates,
+            fb_reset,
+            fb_fields,
+            filed_upper,
+            filed_lower,
+            filed_mixed,
+            filed_nonhex,
+            secret.is_some()
+        );
+        let _ = request.reply.send(SecretAnswer::One(secret));
     }
 
     /// The archive id of the chat a message belongs in. A contact's message
@@ -4588,6 +5594,9 @@ impl Worker {
                 self.remember_identity(pn, lid, name);
                 self.drop_own_chat_calls();
                 self.set_status(LinkStatus::Connected);
+                self.sweep_view_once_placeholders();
+                self.seed_bot_chat_secrets();
+                self.request_bot_anchor_resend();
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -4740,6 +5749,14 @@ impl Worker {
                 }
             }
             E::UndecryptableMessage(undecryptable) => {
+                if undecryptable.info.source.chat.is_bot() {
+                    log::info!(
+                        target: "zapfast::botdiag",
+                        "bot undecryptable unavailable={:?} mode={:?}",
+                        undecryptable.unavailable_type,
+                        undecryptable.decrypt_fail_mode,
+                    );
+                }
                 self.resolve_lid_chat(&undecryptable.info.source.chat).await;
                 self.ingest_undecryptable(
                     &undecryptable.info,
@@ -5643,6 +6660,20 @@ impl Worker {
         };
         let push_name = (!info.push_name.is_empty()).then(|| info.push_name.clone());
         let base = message.get_base_message();
+        if info.source.chat.is_bot() {
+            let context = base.message_context_info.as_option();
+            let inner_fields = bot_replies::wrapped(base).map(debug_set_fields);
+            log::info!(
+                target: "zapfast::botdiag",
+                "bot ingest from_me={from_me} id_len={} fields={:?} inner={inner_fields:?} ctx_secret={} ctx_botmeta={} proto_type={:?} classify_none={}",
+                info.id.len(),
+                debug_set_fields(base),
+                context.is_some_and(|c| c.message_secret.is_some()),
+                context.is_some_and(|c| c.bot_metadata.is_set()),
+                base.protocol_message.as_option().and_then(|p| p.r#type),
+                classify(message).is_none(),
+            );
+        }
         // Our phone's reaction to a contact's list message names the list,
         // and the message is in the chat with them.
         let chat = if from_me
@@ -5758,17 +6789,70 @@ impl Worker {
                         if let Some(existing) = &existing {
                             content.keep_local_paths(&existing.content);
                         }
-                        if let Ok(true) = self
+                        match self
                             .archive
                             .set_edited_content(&chat, &target, &content, &mentions)
                         {
-                            self.emit_message(&chat, &target);
-                            self.emit_chat(&chat);
-                            self.media_changed(
-                                &chat,
-                                existing.as_ref().map(|existing| &existing.content),
-                                Some(&content),
-                            );
+                            Ok(true) => {
+                                self.emit_message(&chat, &target);
+                                self.emit_chat(&chat);
+                                self.media_changed(
+                                    &chat,
+                                    existing.as_ref().map(|existing| &existing.content),
+                                    Some(&content),
+                                );
+                            }
+                            Ok(false) => {
+                                // Bot replies stream in as MESSAGE_EDIT
+                                // stanzas with no earlier bubble to edit:
+                                // the original was never filed (our send
+                                // went out, the bot's first chunk arrived
+                                // as an edit of it). Dropping it loses the
+                                // whole reply, so file the edited body as
+                                // a new bubble under the target instead.
+                                if !from_me {
+                                    log::info!(
+                                        target: "zapfast::botdiag",
+                                        "bot MESSAGE_EDIT for {target} in {chat} has no bubble; filing the edited body as a new message"
+                                    );
+                                    let row = Message {
+                                        id: target.clone(),
+                                        chat: chat.clone(),
+                                        sender: sender.clone(),
+                                        sender_name: push_name.as_ref().map(ToString::to_string),
+                                        from_me: false,
+                                        timestamp: info.timestamp.timestamp(),
+                                        content,
+                                        status: Delivery::None,
+                                        delivered_at: None,
+                                        read_at: None,
+                                        quoted: None,
+                                        reactions: Vec::new(),
+                                        history_order: None,
+                                        edited: true,
+                                        mentions,
+                                        forwarded: forwarded_of(edited.get_base_message()),
+                                        thumbnail: thumbnail_of(edited),
+                                    };
+                                    self.archive_list_message(
+                                        list,
+                                        row,
+                                        Some(message.encode_to_vec()),
+                                        push_name.as_deref(),
+                                        false,
+                                    );
+                                    self.emit_message(&chat, &target);
+                                    self.emit_chat(&chat);
+                                } else {
+                                    log::info!(
+                                        target: "zapfast::botdiag",
+                                        "MESSAGE_EDIT for {target} in {chat} discarded: no bubble to edit"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!("could not apply edit in {chat}: {error}");
+                            }
                         }
                     }
                 }
@@ -6459,6 +7543,44 @@ impl Worker {
         if from_me {
             self.settle_early_receipts(&chat, &id);
         }
+        if unavailable == wa_events::UnavailableType::ViewOnce {
+            // The fanout carried no keys, but the phone's history may
+            // hold the full message. Ask for the batch ending after
+            // the first message after this placeholder, so the batch
+            // can include it: a batch anchored at the placeholder
+            // itself pages backwards from it and can never contain
+            // it. The PDO resend asks for the message itself; this is
+            // the fallback for phones that answer history but not the
+            // resend. If the placeholder is the newest message, no
+            // anchor can include it: ask nothing and leave the PDO
+            // resend as the only recovery.
+            if self.pending_older.contains_key(&chat) {
+                log::info!("view-once placeholder filed; history ask skipped (request pending)");
+            } else if let Some((anchor_id, anchor_from_me, anchor_ts, anchor_form)) =
+                self.view_once_anchor(&chat, &id, info.timestamp.timestamp(), 0)
+            {
+                let (wire_chat, _) = self.history_wire_chat(&chat);
+                let asked = self.request_history_wire(
+                    chat.clone(),
+                    &wire_chat,
+                    anchor_id,
+                    anchor_from_me,
+                    anchor_ts,
+                    false,
+                    true,
+                );
+                if asked {
+                    self.view_once_pending
+                        .insert(chat, (id.clone(), info.timestamp.timestamp(), from_me));
+                }
+                log::info!(
+                    "view-once placeholder filed; history ask {} anchor={anchor_form}",
+                    if asked { "fired" } else { "not sent (offline)" }
+                );
+            } else {
+                log::info!("view-once placeholder filed; history ask skipped anchor=none");
+            }
+        }
     }
 
     /// Archives a message and emits chat and row updates.
@@ -6516,6 +7638,20 @@ impl Worker {
         if let Some(existing) = &existing {
             message.content.keep_local_paths(&existing.content);
             keep_live_location_notice(&mut message.content, existing);
+        }
+        // A recovered fanout (the PDO resend answered) replaces the
+        // view-once placeholder filed for the same id; say so, so the
+        // recovery is visible in the log beside the placeholder's.
+        if existing.as_ref().is_some_and(|existing| {
+            matches!(
+                existing.content,
+                Content::PhoneOnly { view_once: true, .. }
+            )
+        }) && matches!(
+            message.content,
+            Content::Image { .. } | Content::Video { .. } | Content::Audio { .. }
+        ) {
+            log::info!("view-once placeholder replaced by recovered media");
         }
         if let Err(error) = self.archive.insert_message(&message, raw.as_deref()) {
             log::warn!("could not store a message: {error}");
@@ -6998,9 +8134,18 @@ impl Worker {
                 self.request_group_info(&id, false);
             }
             let count = chat.messages.len();
+            // Entries the phone served in this batch, including ones
+            // with no body: an ask answered with none at all is the
+            // phone serving nothing for this chat.
+            let parsed_entries = chat.diagnostics.entries;
             let mut added = 0;
             let mut repeated = 0;
             let mut removed = 0;
+            // A view-once placeholder the batch filled with media, and
+            // one it repeated still masked: whether the phone serves
+            // the full message to this device at all.
+            let mut view_once_filled = 0usize;
+            let mut view_once_still_masked = 0usize;
             let mut failed = 0;
             let mut secrets = HashMap::new();
             let mut sealed = 0;
@@ -7152,6 +8297,20 @@ impl Worker {
                 let mut existed = false;
                 let mut live_location_changed = false;
                 let existing = self.archive.message(&id, &row.id).ok().flatten();
+                // A batch answering a view-once ask that carries the
+                // placeholder's own id says whether the phone serves
+                // it at all, and as what: media fills it, a stub
+                // leaves it masked, anything else names the shape.
+                // Only the content's kind is logged, never its body.
+                if let Some((ph_id, _, _)) = self.view_once_pending.get(&id)
+                    && *ph_id == row.id
+                {
+                    log::info!(
+                        "view-once batch: placeholder present content={} chat={:x}",
+                        row.content.kind_name(),
+                        chat_hash(&id)
+                    );
+                }
                 // A transcript already on screen is not paged again, so a
                 // status history moves forward, such as a voice message the
                 // phone played, is sent to it.
@@ -7197,6 +8356,21 @@ impl Worker {
                     } else {
                         added += 1;
                     }
+                    if matches!(
+                        before.as_ref(),
+                        Some(Content::PhoneOnly { view_once: true, .. })
+                    ) {
+                        if matches!(
+                            row.content,
+                            Content::Image { .. }
+                                | Content::Video { .. }
+                                | Content::Audio { .. }
+                        ) {
+                            view_once_filled += 1;
+                        } else if matches!(row.content, Content::PhoneOnly { .. }) {
+                            view_once_still_masked += 1;
+                        }
+                    }
                     if before.as_ref() != Some(&row.content)
                         && (before.as_ref().is_some_and(Content::listable)
                             || row.content.listable())
@@ -7224,11 +8398,57 @@ impl Worker {
             }
             if !metadata && self.pending_older.contains_key(&id) {
                 log::info!(
-                    "history reload: archived added={added}, repeated={repeated}, removed={removed}, failed={failed}"
+                    "history reload: archived added={added}, repeated={repeated}, removed={removed}, failed={failed} chat={:x}",
+                    chat_hash(&id)
                 );
             }
             if sealed > 0 {
                 log::info!("history: encrypted edits={sealed}, not opened={unopened}");
+            }
+            if view_once_filled > 0 || view_once_still_masked > 0 {
+                log::info!(
+                    "view-once history: filled={view_once_filled} still_masked={view_once_still_masked} chat={:x}",
+                    chat_hash(&id)
+                );
+            }
+            if view_once_filled > 0 {
+                // A fill retires the ladder for this chat, whichever
+                // ask's batch carried it.
+                self.view_once_steps.remove(&id);
+                self.view_once_exhausted.remove(&id);
+                self.view_once_empty_batches.remove(&id);
+            }
+            // A sweep ask's batch: a fill clears the chat's anchor
+            // ladder (above), anything else climbs to the next anchor
+            // and re-asks at once, so one sweep walks the whole
+            // ladder. A batch that served nothing at all does not
+            // climb: the phone is serving nothing for this chat, so
+            // another anchor would not help either; three such
+            // batches in a row exhaust the chat for this session.
+            if !metadata && let Some((ph_id, ph_ts, ph_from_me)) = self.view_once_pending.remove(&id)
+            {
+                if view_once_filled > 0 {
+                    // Cleared above; nothing to climb.
+                } else if parsed_entries == 0 {
+                    let empty = self.view_once_empty_batches.entry(id.clone()).or_insert(0);
+                    *empty += 1;
+                    let empty = *empty;
+                    if empty >= 3 {
+                        self.view_once_exhausted.insert(id.clone());
+                        log::info!(
+                            "view-once batch empty thrice: chat={:x}; not asking again this session",
+                            chat_hash(&id)
+                        );
+                    } else {
+                        log::info!(
+                            "view-once batch empty: chat={:x} strikes={empty}",
+                            chat_hash(&id)
+                        );
+                    }
+                } else {
+                    self.view_once_empty_batches.remove(&id);
+                    self.climb_view_once_ladder(&id, &ph_id, ph_ts, ph_from_me);
+                }
             }
             for reaction in chat.reactions {
                 self.apply_history_reaction(&id, reaction, &secrets);
@@ -7596,7 +8816,26 @@ impl Worker {
         explicit: bool,
         background: bool,
     ) -> bool {
-        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat)) else {
+        self.request_history_wire(chat.clone(), &chat, id, from_me, timestamp, explicit, background)
+    }
+
+    /// Like [`Self::request_history`], but the request names `wire_chat`
+    /// on the wire while the pending bookkeeping stays under `chat`. A
+    /// direct chat the phone addresses by privacy id is filed here under
+    /// its phone number; asking the phone for history under the number
+    /// can answer with an empty batch, so the sweep asks under the
+    /// privacy id when the mapping is known.
+    fn request_history_wire(
+        &mut self,
+        chat: ChatId,
+        wire_chat: &str,
+        id: String,
+        from_me: bool,
+        timestamp: i64,
+        explicit: bool,
+        background: bool,
+    ) -> bool {
+        let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(wire_chat)) else {
             // Offline requests retry after reconnection; the banner shows state.
             if !background {
                 self.emit(Event::OlderFetched {
@@ -9767,6 +11006,19 @@ impl Worker {
                     Some(_) => Delivery::Failed,
                     None => Delivery::Sent,
                 };
+                if let Some(error) = &error {
+                    // The send result otherwise only reaches the UI bubble,
+                    // so a failure leaves no trace in the log. Keep the
+                    // error text: it is the only evidence of why a send
+                    // failed (offline, session, server refusal). Only the
+                    // chat's server is logged, never the full JID: a 1:1
+                    // chat id carries a phone number.
+                    let chat_server = chat.rsplit('@').next().unwrap_or("");
+                    log::warn!(
+                        "send failed: chat_server={chat_server} id_len={} error={error}",
+                        id.len()
+                    );
+                }
                 if error.is_some() {
                     // A failed send is never acked; a retry stores the row again.
                     self.awaiting_ack.remove(&id);
@@ -9799,6 +11051,22 @@ impl Worker {
                     })
                     .map_err(|error| failure_text(self.locale, &error));
                 self.emit(Event::Motion {
+                    chat,
+                    message: id,
+                    result,
+                });
+            }
+            Command::DownloadStickerAudio { chat, message } => {
+                self.download_sticker_audio(chat, message)
+            }
+            Command::StickerAudioDownloaded { chat, id, result } => {
+                let result = result
+                    .and_then(|path| {
+                        let saved = self.archive.put_sticker_audio_path(&chat, &id, Some(&path));
+                        self.record_download(path, saved)
+                    })
+                    .map_err(|error| failure_text(self.locale, &error));
+                self.emit(Event::StickerAudio {
                     chat,
                     message: id,
                     result,
@@ -10380,6 +11648,12 @@ impl Worker {
         unsent: Unsent,
         reason: Refusal,
     ) {
+        // A refusal also only reaches the UI; log it so a send that
+        // never leaves the app (offline, unquotable reply) is visible
+        // in the log with its reason. Only the chat's server is logged,
+        // never the full JID.
+        let chat_server = chat.rsplit('@').next().unwrap_or("");
+        log::warn!("send refused: chat_server={chat_server} reason={reason:?}");
         self.emit(Event::SendRefused {
             chat,
             quoting,
@@ -11251,6 +12525,16 @@ impl Worker {
                 media.url = None;
                 return Some(Box::new(media.clone()));
             }
+            if let Some(media) = fresh_base
+                .audio_sticker_message
+                .as_option_mut()
+                .and_then(|wrapper| wrapper.message.as_option_mut())
+                .and_then(|inner| inner.sticker_message.as_option_mut())
+            {
+                media.direct_path = Some(direct);
+                media.url = None;
+                return Some(Box::new(media.clone()));
+            }
             None
         };
         let dir = self.download_dir(&chat);
@@ -11405,6 +12689,53 @@ impl Worker {
             )
             .await;
             let _ = commands.send(Command::MotionDownloaded { chat, id, result });
+        });
+    }
+
+    /// Downloads an audio sticker's sound into the cache. It is fetched like
+    /// any attachment: verified, under the size limit, and within the deadline.
+    fn download_sticker_audio(&mut self, chat: ChatId, id: String) {
+        let raw = self.archive.raw(&chat, &id).ok().flatten();
+        let audio = raw
+            .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+            .and_then(|message| sticker_audio_of(message.get_base_message()).cloned());
+        let (client, audio) = match (self.client.clone(), audio) {
+            (Some(client), Some(audio)) if !attachment_is_too_large(audio.file_length) => {
+                (client, audio)
+            }
+            (client, audio) => {
+                let locale = self.locale;
+                let error = match (client, audio) {
+                    (None, _) => crate::i18n::gettext(locale, "Not connected to WhatsApp"),
+                    (_, None) => {
+                        crate::i18n::gettext(locale, "The sticker sound has not arrived")
+                    }
+                    _ => std::borrow::Cow::Owned(attachment_limit_text(locale)),
+                }
+                .into_owned();
+                self.emit(Event::StickerAudio {
+                    chat,
+                    message: id,
+                    result: Err(error),
+                });
+                return;
+            }
+        };
+        let mime = audio
+            .mimetype
+            .clone()
+            .filter(|mime| !mime.is_empty())
+            .unwrap_or_else(|| "audio/ogg".to_owned());
+        let dir = self.dirs.media_cache_dir();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let path = media_path(&dir, &chat, &format!("{id}-sticker-audio"), &mime, None);
+            let result = with_attachment_deadline(
+                attachment_deadline(audio.file_length),
+                download_attachment(&client, &audio, &dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
+            )
+            .await;
+            let _ = commands.send(Command::StickerAudioDownloaded { chat, id, result });
         });
     }
 
@@ -12860,6 +14191,26 @@ impl Worker {
             self.refuse(chat, quoting, Unsent::Sticker, Refusal::Offline);
             return;
         };
+        // A sticker that arrived with a sound keeps it when re-sent:
+        // find the message that carried this file and, when its sound
+        // is not downloaded yet, its keys so the task can fetch it.
+        let mut audio_source = self.archive.sticker_audio_source(&path).ok().flatten();
+        if audio_source.is_none() {
+            // A favorite or pack copy is a different file from the
+            // message's own, so the path lookup above misses: match the
+            // sticker by its content hash instead.
+            if let Some(hash) = sticker_file_hash(&path) {
+                audio_source = self.sticker_audio_source_by_hash(&hash);
+            }
+        }
+        let audio_keys = audio_source.as_ref().and_then(|(src_chat, src_id, _)| {
+            self.archive
+                .raw(src_chat, src_id)
+                .ok()
+                .flatten()
+                .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+                .and_then(|message| sticker_audio_of(message.get_base_message()).cloned())
+        });
         let commands = self.commands.clone();
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
@@ -12870,7 +14221,14 @@ impl Worker {
                 let bytes = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let prepared = prepare_sticker(&client, bytes).await?;
+                let audio = sticker_sound_bytes(
+                    &client,
+                    &dir,
+                    audio_source.as_ref(),
+                    audio_keys.as_ref(),
+                )
+                .await;
+                let prepared = prepare_sticker(&client, bytes, audio).await?;
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
             .await;
@@ -13748,7 +15106,7 @@ fn outgoing_location(
 
 /// Extracts quote and mention context from a message.
 fn context_of(base: &wa::Message) -> Option<&wa::ContextInfo> {
-    if let Some(inner) = bot_replies::invoked(base) {
+    if let Some(inner) = bot_replies::wrapped(base) {
         return context_of(inner);
     }
     if let Some(reply) = base.rich_response_message.as_option() {
@@ -13970,42 +15328,102 @@ fn live_location_newer(share: &Message, incoming: &Content) -> bool {
     }
 }
 
-/// A Lottie sticker's media lives in FutureProofMessage -> Message -> StickerMessage.
-/// Use the same extraction for both classification and downloads.
+/// A Lottie or audio sticker's media lives in FutureProofMessage -> Message ->
+/// StickerMessage. Use the same extraction for classification and downloads.
 fn sticker_of(base: &wa::Message) -> Option<&wa::message::StickerMessage> {
-    base.sticker_message.as_option().or_else(|| {
-        base.lottie_sticker_message
-            .as_option()?
-            .message
-            .as_option()?
-            .sticker_message
-            .as_option()
-    })
+    base.sticker_message
+        .as_option()
+        .or_else(|| {
+            base.lottie_sticker_message
+                .as_option()?
+                .message
+                .as_option()?
+                .sticker_message
+                .as_option()
+        })
+        .or_else(|| {
+            base.audio_sticker_message
+                .as_option()?
+                .message
+                .as_option()?
+                .sticker_message
+                .as_option()
+        })
+}
+
+/// The sound an audio sticker carries beside its picture.
+fn sticker_audio_of(base: &wa::Message) -> Option<&wa::message::AudioMessage> {
+    match sticker_of(base)?.audio.as_ref()? {
+        wa::message::sticker_message::Audio::AudioMessage(audio) => Some(audio),
+        _ => None,
+    }
 }
 
 /// Converts a protocol message to visible content, or `None` for internal
 /// traffic. Takes the whole message, wrappers included: view-once media
 /// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
 /// shows a placeholder instead of an attachment that cannot be fetched.
-fn classify(message: &wa::Message) -> Option<Content> {
-    let content = classify_base(message.get_base_message())?;
-    // Interactive messages travel in the same wrapper, so only media turns
-    // into a placeholder.
-    if message.is_view_once()
-        && let Some(kind) = crate::model::OnceMedia::of(&content)
-    {
-        return Some(Content::PhoneOnly {
-            view_once: true,
-            live_location: false,
-            once: Some(kind),
-        });
+/// Temporary diagnostics for bot chats: which fields a message carries,
+/// names only, never values.
+fn debug_set_fields(base: &wa::Message) -> Vec<&'static str> {
+    macro_rules! fields {
+        ($($name:ident),* $(,)?) => {{
+            let mut set = Vec::new();
+            $( if base.$name.is_set() { set.push(stringify!($name)); } )*
+            set
+        }};
     }
-    Some(content)
+    let mut set = fields!(
+        sender_key_distribution_message, image_message, contact_message,
+        location_message, extended_text_message, document_message,
+        audio_message, video_message, protocol_message, contacts_array_message,
+        highly_structured_message, live_location_message, template_message,
+        sticker_message, group_invite_message, template_button_reply_message,
+        product_message, device_sent_message, message_context_info,
+        list_message, view_once_message, order_message, list_response_message,
+        ephemeral_message, buttons_message, buttons_response_message,
+        interactive_message, reaction_message, poll_creation_message,
+        poll_update_message, keep_in_chat_message, document_with_caption_message,
+        request_phone_number_message, view_once_message_v2, enc_reaction_message,
+        edited_message, view_once_message_v2_extension, poll_creation_message_v2,
+        scheduled_call_creation_message, ptv_message, bot_invoke_message,
+        call_log_messsage, message_history_bundle, enc_comment_message,
+        lottie_sticker_message, event_message, enc_event_response_message,
+        comment_message, placeholder_message, secret_encrypted_message,
+        album_message, sticker_pack_message, associated_child_message,
+        rich_response_message, status_notification_message, bot_task_message,
+        message_history_notice, bot_forwarded_message, music_message,
+        audio_sticker_message, instant_image_message, instant_video_message,
+        interactive_response_message, poll_creation_message_v3,
+        poll_creation_message_v4, poll_creation_message_v5,
+        poll_creation_message_v6, question_message, question_reply_message,
+        question_response_message, spoiler_message, conditional_reveal_message,
+        poll_add_option_message, event_invite_message, group_root_key_share,
+        root_secret_distribute_message, status_mention_message,
+        group_status_mention_message, limit_sharing_message,
+        bot_platform_registration_success_message, bot_group_participant_message,
+        pin_in_chat_message, sticker_sync_rmr_message, send_payment_message,
+        request_payment_message, payment_invite_message, invoice_message,
+        decline_payment_request_message, scheduled_call_edit_message,
+        newsletter_admin_invite_message, bcall_message, group_mentioned_message,
+        poll_result_snapshot_message, poll_result_snapshot_message_v3,
+        fast_ratchet_key_sender_key_distribution_message,
+    );
+    if base.conversation.is_some() {
+        set.push("conversation");
+    }
+    set
+}
+
+fn classify(message: &wa::Message) -> Option<Content> {
+    // View-once media carries its download keys like any other attachment,
+    // so it renders as the media it is instead of a phone-only placeholder.
+    classify_base(message.get_base_message())
 }
 
 /// [`classify`] for a message with its wrappers already removed.
 fn classify_base(base: &wa::Message) -> Option<Content> {
-    if let Some(inner) = bot_replies::invoked(base) {
+    if let Some(inner) = bot_replies::wrapped(base) {
         return classify_base(inner);
     }
     if let Some(text) = base.text_content() {
@@ -14103,6 +15521,12 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         let lottie = base.lottie_sticker_message.is_set()
             || sticker.is_lottie.unwrap_or(false)
             || sticker.mimetype.as_deref() == Some("application/was");
+        // A video sticker is a clip wearing a sticker's clothes: it moves
+        // whether or not the sender set the animated flag.
+        let video = sticker
+            .mimetype
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("video/"));
         let mut attachment = media(
             sticker.mimetype.as_ref(),
             sticker.file_length,
@@ -14114,7 +15538,8 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
         }
         return Some(Content::Sticker {
             media: attachment,
-            animated: lottie || sticker.is_animated.unwrap_or(false),
+            animated: lottie || video || sticker.is_animated.unwrap_or(false),
+            audio: sticker_audio_of(base).map(|_| Default::default()),
         });
     }
     if let Some(location) = base.location_message.as_option() {
@@ -14869,7 +16294,50 @@ async fn prepare_document(
 }
 
 /// Uploads a WebP sticker and builds its message without a library builder.
-async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
+/// The sound bytes for a sticker being re-sent, from its source
+/// message: read from disk when downloaded, fetched with its keys
+/// when not. `None` sends the sticker silent rather than not at all.
+async fn sticker_sound_bytes(
+    client: &Client,
+    dir: &Path,
+    source: Option<&(String, String, Option<PathBuf>)>,
+    keys: Option<&wa::message::AudioMessage>,
+) -> Option<(Vec<u8>, String)> {
+    let (src_chat, src_id, audio_path) = source?;
+    let mime = keys
+        .and_then(|keys| keys.mimetype.clone())
+        .filter(|mime| !mime.is_empty())
+        .unwrap_or_else(|| "audio/ogg".to_owned());
+    let path = match audio_path {
+        Some(path) => path.clone(),
+        None => {
+            let keys = keys?;
+            if attachment_is_too_large(keys.file_length) {
+                return None;
+            }
+            let path = media_path(dir, src_chat, &format!("{src_id}-sticker-audio"), &mime, None);
+            with_attachment_deadline(
+                attachment_deadline(keys.file_length),
+                download_attachment(client, keys, dir, &path, ATTACHMENT_DOWNLOAD_LIMIT),
+            )
+            .await
+            .inspect_err(|error| {
+                log::warn!("sticker sound fetch failed, sending silent: {error}");
+            })
+            .ok()?
+        }
+    };
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    Some((bytes, mime))
+}
+
+async fn prepare_sticker(
+    client: &Client,
+    bytes: Vec<u8>,
+    // The sticker's sound as (bytes, mime), when it has one: it goes
+    // out in the `audio_sticker_message` wrapper, as phones send it.
+    audio: Option<(Vec<u8>, String)>,
+) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
         move || {
@@ -14886,23 +16354,48 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
         .upload(bytes.clone(), MediaType::Sticker, UploadOptions::default())
         .await
         .map_err(|error| error.to_string())?;
-    let message = {
+    let mut sticker = {
+        let mut proto = wa::message::StickerMessage::default();
+        proto.url = Some(upload.url);
+        proto.direct_path = Some(upload.direct_path);
+        proto.media_key = Some(upload.media_key.to_vec());
+        proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        proto.file_sha256 = Some(upload.file_sha256.to_vec());
+        proto.file_length = Some(upload.file_length);
+        proto.mimetype = Some("image/webp".to_owned());
+        proto.media_key_timestamp = Some(upload.media_key_timestamp);
+        proto.is_animated = Some(animated);
+        proto.width = Some(width);
+        proto.height = Some(height);
+        proto
+    };
+    if let Some((audio_bytes, audio_mime)) = audio {
+        let audio_upload = client
+            .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        let sound_message = audio_message(
+            audio_upload,
+            AudioOptions::default().with_mimetype(audio_mime),
+        );
+        if let Some(audio_proto) = sound_message.audio_message.as_option().cloned() {
+            sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+                Box::new(audio_proto),
+            ));
+        }
+    }
+    let has_audio = sticker.audio.is_some();
+    let message = if has_audio {
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
         let mut proto = wa::Message::default();
-        proto.sticker_message = MessageField::some({
-            let mut proto = wa::message::StickerMessage::default();
-            proto.url = Some(upload.url);
-            proto.direct_path = Some(upload.direct_path);
-            proto.media_key = Some(upload.media_key.to_vec());
-            proto.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
-            proto.file_sha256 = Some(upload.file_sha256.to_vec());
-            proto.file_length = Some(upload.file_length);
-            proto.mimetype = Some("image/webp".to_owned());
-            proto.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto.is_animated = Some(animated);
-            proto.width = Some(width);
-            proto.height = Some(height);
-            proto
-        });
+        proto.audio_sticker_message = MessageField::some(wrapper);
+        proto
+    } else {
+        let mut proto = wa::Message::default();
+        proto.sticker_message = MessageField::some(sticker);
         proto
     };
     Ok(Prepared {
@@ -14915,6 +16408,9 @@ async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, St
                 Some(height),
             ),
             animated,
+            // The sound's keys ride in the archived raw; its file is
+            // fetched on the first tap, like a received sticker's.
+            audio: has_audio.then(StickerAudio::default),
         },
         thumbnail: None,
         bytes,
@@ -15293,12 +16789,26 @@ pub(super) async fn file_outbound(
         let once = crate::model::OnceMedia::of(&content)
             .filter(|kind| *kind == crate::model::OnceMedia::Photo)
             .ok_or_else(|| "View once is only available for photos".to_owned())?;
-        content = Content::PhoneOnly {
-            view_once: true,
-            live_location: false,
-            once: Some(once),
-        };
-        None
+        let _ = once;
+        // Our own view-once photo shows here like any other photo; the
+        // view-once flag still goes out on the wire.
+        let path = media_path(
+            dir,
+            chat,
+            &id,
+            &prepared.mime,
+            prepared.file_name.as_deref(),
+        );
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|error| error.to_string())?;
+        tokio::fs::write(&path, &prepared.bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(media) = content.media_mut() {
+            media.path = Some(path);
+        }
+        prepared.thumbnail
     } else {
         let path = media_path(
             dir,
@@ -15498,6 +17008,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             diagnostics.edit_without_body += usize::from(protocol.edited_message.is_unset());
         }
         diagnostics.edited_wrappers += usize::from(original.edited_message.is_set());
+        diagnostics.view_once_full += usize::from(original.is_view_once());
         diagnostics.encrypted_edits += usize::from(
             base.secret_encrypted_message
                 .as_option()
@@ -15667,16 +17178,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
             diagnostics.unclassified += 1;
             continue;
         };
-        // Normalizing an edit must not remove an outer view-once restriction.
-        if original.is_view_once()
-            && let Some(kind) = crate::model::OnceMedia::of(&content)
-        {
-            content = Content::PhoneOnly {
-                view_once: true,
-                live_location: false,
-                once: Some(kind),
-            };
-        }
+        // View-once media renders as the media it is, edits included.
         if matches!(content, Content::LiveLocation { .. })
             && let Some(last) = info.final_live_location.as_option()
         {
@@ -19523,12 +21025,11 @@ mod tests {
     }
 
     /// View-once media that arrives whole, in any of its wrappers or with
-    /// only the inline flag, is filed as the view-once placeholder for its
-    /// kind, never as an attachment to download. The same wrapper around an
-    /// interactive message, or around plain media, changes nothing else.
+    /// only the inline flag, renders as the media it is, with its download
+    /// keys. The same wrapper around an interactive message, or around
+    /// plain media, changes nothing else.
     #[test]
-    fn view_once_media_becomes_a_placeholder_for_its_kind() {
-        use crate::model::OnceMedia;
+    fn view_once_media_renders_as_media() {
         let photo = || {
             let mut proto = wa::message::ImageMessage::default();
             proto.mimetype = Some("image/jpeg".into());
@@ -19547,13 +21048,6 @@ mod tests {
                 proto
             });
             proto
-        };
-        let placeholder = |kind| {
-            Some(Content::PhoneOnly {
-                view_once: true,
-                live_location: false,
-                once: Some(kind),
-            })
         };
         let wrapped = [
             {
@@ -19574,7 +21068,10 @@ mod tests {
             image(Some(true)),
         ];
         for message in &wrapped {
-            assert_eq!(classify(message), placeholder(OnceMedia::Photo));
+            assert!(matches!(
+                classify(message),
+                Some(Content::Image { .. })
+            ));
         }
         let video = {
             let mut proto = wa::Message::default();
@@ -19589,7 +21086,10 @@ mod tests {
             }));
             proto
         };
-        assert_eq!(classify(&video), placeholder(OnceMedia::Video));
+        assert!(matches!(
+            classify(&video),
+            Some(Content::Video { .. })
+        ));
         let audio = |ptt| {
             let mut proto = wa::Message::default();
             proto.view_once_message_v2 = MessageField::some(wrap({
@@ -19604,8 +21104,20 @@ mod tests {
             }));
             proto
         };
-        assert_eq!(classify(&audio(true)), placeholder(OnceMedia::Voice));
-        assert_eq!(classify(&audio(false)), placeholder(OnceMedia::Audio));
+        assert!(matches!(
+            classify(&audio(true)),
+            Some(Content::Audio {
+                voice_note: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classify(&audio(false)),
+            Some(Content::Audio {
+                voice_note: false,
+                ..
+            })
+        ));
 
         assert!(matches!(
             classify(&image(None)),
@@ -19638,8 +21150,285 @@ mod tests {
         );
     }
 
+    /// A view-once photo in its v2 wrapper, as the phone serves it whole.
+    fn view_once_photo() -> wa::Message {
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some({
+            let mut photo = wa::message::ImageMessage::default();
+            photo.mimetype = Some("image/jpeg".into());
+            photo.view_once = Some(true);
+            photo
+        });
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message_v2 = MessageField::some({
+            let mut future = wa::message::FutureProofMessage::default();
+            future.message = MessageField::some(inner);
+            future
+        });
+        wrapped
+    }
+
+    /// Files a view-once placeholder for an unavailable fanout, as
+    /// `ingest_undecryptable` does in vivo: no raw body, no keys.
+    fn file_view_once_placeholder(worker: &mut Worker, chat: &str, id: &str, at: i64) {
+        let info = MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: chat.parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            ..Default::default()
+        };
+        worker.ingest_undecryptable(
+            &info,
+            wa_events::UnavailableType::ViewOnce,
+            wa_events::DecryptFailMode::Show,
+        );
+    }
+
+    /// An incoming text message, for anchoring history after a
+    /// placeholder.
+    fn incoming_text(chat: &str, id: &str, at: i64) -> (Arc<wa::Message>, MessageInfo) {
+        let chat_jid: Jid = chat.parse().unwrap();
+        let info = MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: chat_jid.clone(),
+                sender: chat_jid,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            ..Default::default()
+        };
+        let mut message = wa::Message::default();
+        message.conversation = Some("later".into());
+        (Arc::new(message), info)
+    }
+
+    /// A history batch for `chat` holding one unrelated text message.
+    fn unrelated_batch(chat: &str) -> ParsedHistory {
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            let mut text = wa::Message::default();
+            text.conversation = Some("unrelated".into());
+            proto.messages = vec![receipt_tests::history_entry(
+                chat,
+                "other",
+                false,
+                None,
+                text,
+                Vec::new(),
+                None,
+            )];
+            proto
+        });
+        ParsedHistory {
+            chats: vec![parsed],
+            push_names: Vec::new(),
+            lids: Vec::new(),
+            stickers: Vec::new(),
+        }
+    }
+
+    /// A history batch for `chat` that served no entries at all.
+    fn empty_batch(chat: &str) -> ParsedHistory {
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            proto.messages = Vec::new();
+            proto
+        });
+        ParsedHistory {
+            chats: vec![parsed],
+            push_names: Vec::new(),
+            lids: Vec::new(),
+            stickers: Vec::new(),
+        }
+    }
+
+    /// A view-once photo the phone serves whole — whether the PDO
+    /// resend or a history batch delivers it — replaces the
+    /// placeholder filed for the unavailable fanout.
+    #[test]
+    fn a_recovered_view_once_photo_replaces_its_placeholder() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(matches!(
+            stored.content,
+            Content::PhoneOnly {
+                view_once: true,
+                ..
+            }
+        ));
+        assert_eq!(worker.archive.raw(chat, "once").unwrap(), None);
+        // The full message, as the PDO resend would deliver it: the
+        // same id, view-once wrapper, image.
+        let info = MessageInfo {
+            id: "once".into(),
+            source: MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: chat.parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(100).unwrap(),
+            ..Default::default()
+        };
+        worker.ingest(&Arc::new(view_once_photo()), &info);
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(
+            matches!(stored.content, Content::Image { .. }),
+            "{:?}",
+            stored.content
+        );
+    }
+
+    /// The anchor ladder never names the placeholder itself: a batch
+    /// anchored at it pages backwards from it and can never contain
+    /// it. A placeholder that is the newest message has no anchor at
+    /// all, and its chat is spent for the session; a later incoming
+    /// message anchors rung 0, the newest message rung 1.
+    #[test]
+    fn view_once_ladder_never_anchors_on_the_placeholder() {
+        let chat = "200@s.whatsapp.net";
+        let chat_id: ChatId = chat.to_owned();
+        // Placeholder is the newest message: no rung has an anchor.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 0), None);
+        assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 1), None);
+        assert!(!worker.ask_view_once(&chat_id, "once", 1_000, false));
+        assert!(worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_pending.contains_key(chat));
+
+        // A later incoming message anchors rung 0; the newest message
+        // (the same one) anchors rung 1.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        let (message, info) = incoming_text(chat, "later", 1_060);
+        worker.ingest(&message, &info);
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 0),
+            Some(("later".to_owned(), false, 1_060, "incoming"))
+        );
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 1),
+            Some(("later".to_owned(), false, 1_060, "newest"))
+        );
+        // Offline the ask goes nowhere, but the chat is not spent: a
+        // later connection can still ask.
+        assert!(!worker.ask_view_once(&chat_id, "once", 1_000, false));
+        assert!(!worker.view_once_exhausted.contains(chat));
+
+        // Only a later own message: rung 0 falls back to it.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        let (message, info) = receipt_tests::sent_elsewhere(chat, "own-later", 1_060);
+        worker.ingest(&message, &info);
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 0),
+            Some(("own-later".to_owned(), true, 1_060, "after"))
+        );
+    }
+
+    /// A history batch that carries the placeholder's id as full media
+    /// fills it and clears the ladder.
+    #[test]
+    fn view_once_history_batch_fills_the_placeholder_and_clears_the_ladder() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.view_once_steps.insert(chat.to_owned(), 0);
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            proto.messages = vec![receipt_tests::history_entry(
+                chat,
+                "once",
+                false,
+                None,
+                view_once_photo(),
+                Vec::new(),
+                None,
+            )];
+            proto
+        });
+        worker.apply_history(
+            ParsedHistory {
+                chats: vec![parsed],
+                push_names: Vec::new(),
+                lids: Vec::new(),
+                stickers: Vec::new(),
+            },
+            false,
+        );
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(
+            matches!(stored.content, Content::Image { .. }),
+            "{:?}",
+            stored.content
+        );
+        assert!(!worker.view_once_pending.contains_key(chat));
+        assert!(!worker.view_once_steps.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_empty_batches.contains_key(chat));
+    }
+
+    /// An unfilled batch climbs the ladder (incoming-after, then
+    /// newest); once both rungs fail the chat is spent for the
+    /// session, and the sweep asks it no more.
+    #[test]
+    fn view_once_ladder_climbs_once_then_spends_the_chat() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        // A newer message, so rung 1 has a real anchor.
+        let (message, info) = incoming_text(chat, "newer", 200);
+        worker.ingest(&message, &info);
+        // First unfilled batch: rung 0 fails, climb to rung 1.
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.apply_history(unrelated_batch(chat), false);
+        assert_eq!(worker.view_once_steps.get(chat), Some(&1));
+        assert!(!worker.view_once_pending.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        // Second unfilled batch: rung 1 fails, the ladder is spent.
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.apply_history(unrelated_batch(chat), false);
+        assert!(worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_pending.contains_key(chat));
+    }
+
+    /// Batches that serve nothing at all do not climb the ladder:
+    /// three in a row spend the chat for the session.
+    #[test]
+    fn three_empty_view_once_batches_spend_the_chat() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        for strikes in 1..=3u8 {
+            worker
+                .view_once_pending
+                .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+            worker.apply_history(empty_batch(chat), false);
+            assert_eq!(worker.view_once_steps.get(chat), None);
+            assert_eq!(worker.view_once_empty_batches.get(chat), Some(&strikes));
+            assert_eq!(worker.view_once_exhausted.contains(chat), strikes == 3);
+        }
+    }
+
     #[tokio::test]
-    async fn outgoing_view_once_photos_preserve_wire_metadata_without_caching_the_photo() {
+    async fn outgoing_view_once_photos_preserve_wire_metadata_and_show_the_photo() {
         let directory = tempfile::tempdir().unwrap();
         let store = whatsapp_rust::store::SqliteStore::open(
             directory.path().join("session.db").to_str().unwrap(),
@@ -19704,19 +21493,10 @@ mod tests {
             .unwrap();
             assert_eq!(row.quoted, Some(quote.clone()));
             if view_once {
-                assert_eq!(
-                    row.content,
-                    Content::PhoneOnly {
-                        view_once: true,
-                        live_location: false,
-                        once: Some(crate::model::OnceMedia::Photo),
-                    }
-                );
-                assert!(row.thumbnail.is_none());
-                assert!(
-                    !cache.exists(),
-                    "view-once bytes must not be cached locally"
-                );
+                // Our own view-once photo shows here like any other photo.
+                let path = row.content.media().unwrap().path.as_ref().unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3, 4]);
+                assert_eq!(row.thumbnail, Some(vec![1, 2, 3]));
             } else {
                 let path = row.content.media().unwrap().path.as_ref().unwrap();
                 assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3, 4]);
@@ -22011,6 +23791,7 @@ mod receipt_tests {
         let (events, events_rx) = std::sync::mpsc::channel();
         let (commands, inbox) = mpsc::unbounded_channel();
         let (wa_sender, wa_events) = mpsc::unbounded_channel();
+        let (secret_sender, _secret_requests) = mpsc::unbounded_channel();
         // Each worker gets its own directory: tests run in parallel, and one
         // test's cached avatar or download must not answer another's lookup.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -22051,6 +23832,8 @@ mod receipt_tests {
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
             wa_sender,
+            secret_sender,
+            secret_diag: SecretDiag::default(),
             me_pn: Some(ME.to_owned()),
             me_lid: None,
             me_name: None,
@@ -22093,6 +23876,12 @@ mod receipt_tests {
             presence_generation: 0,
             channel_list_generation: 0,
             pending_older: HashMap::new(),
+            anchor_resend_fired: false,
+            wasa_recovery_fired: false,
+            view_once_steps: HashMap::new(),
+            view_once_pending: HashMap::new(),
+            view_once_exhausted: HashSet::new(),
+            view_once_empty_batches: HashMap::new(),
             older_warned: HashSet::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
@@ -22373,7 +24162,7 @@ mod receipt_tests {
         assert_eq!(status(&worker, "new"), Delivery::Read);
     }
 
-    fn sent_elsewhere(chat: &str, id: &str, timestamp: i64) -> (Arc<wa::Message>, MessageInfo) {
+    pub(super) fn sent_elsewhere(chat: &str, id: &str, timestamp: i64) -> (Arc<wa::Message>, MessageInfo) {
         let chat: Jid = chat.parse().unwrap();
         let info = MessageInfo {
             id: id.into(),
@@ -22674,7 +24463,7 @@ mod receipt_tests {
         assert_eq!(parsed.ephemeral_setting_timestamp, Some(1_700_000_000));
     }
 
-    fn history_entry(
+    pub(super) fn history_entry(
         chat: &str,
         id: &str,
         from_me: bool,
@@ -23356,7 +25145,7 @@ mod receipt_tests {
         assert!(image.edited);
         assert_eq!(
             worker.archive.meta("derived").unwrap().as_deref(),
-            Some("4")
+            Some("5")
         );
     }
 
@@ -29402,6 +31191,7 @@ mod saved_download_tests {
         message.content = Content::Sticker {
             media: message.content.media().unwrap().clone(),
             animated: false,
+            audio: None,
         };
         worker.archive.insert_message(&message, None).unwrap();
         let key = (message.chat.clone(), message.id.clone());
@@ -29974,9 +31764,36 @@ mod lottie_sticker_tests {
         let content = classify(&message).expect("recognized Lottie");
         assert!(matches!(
             content,
-            Content::Sticker { media, animated: true } if media.mime == "application/was"
+            Content::Sticker { media, animated: true, .. } if media.mime == "application/was"
         ));
         assert!(sticker_of(message.get_base_message()).is_some());
+    }
+
+    #[test]
+    fn recognizes_audio_sticker_and_keeps_its_sound() {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
+            Box::new(audio),
+        ));
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
+        let mut message = wa::Message::default();
+        message.audio_sticker_message = MessageField::some(wrapper);
+        let content = classify(&message).expect("recognized audio sticker");
+        assert!(matches!(
+            content,
+            Content::Sticker {
+                media,
+                animated: false,
+                audio: Some(_),
+            } if media.mime == "image/webp"
+        ));
+        assert!(sticker_audio_of(message.get_base_message()).is_some());
     }
 
     #[test]
@@ -29987,7 +31804,19 @@ mod lottie_sticker_tests {
         message.sticker_message = MessageField::some(sticker);
         assert!(matches!(
             classify(&message),
-            Some(Content::Sticker { media, animated: false }) if media.mime == "image/webp"
+            Some(Content::Sticker { media, animated: false, .. }) if media.mime == "image/webp"
+        ));
+    }
+
+    #[test]
+    fn a_video_sticker_moves_even_without_the_animated_flag() {
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("video/mp4".to_owned());
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(sticker);
+        assert!(matches!(
+            classify(&message),
+            Some(Content::Sticker { media, animated: true, .. }) if media.mime == "video/mp4"
         ));
     }
 }

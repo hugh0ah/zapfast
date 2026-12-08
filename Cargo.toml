@@ -238,6 +238,14 @@ fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "eef40140a
 # Self-update from GitHub releases with signed checksums, a helper and rollback.
 fastframe-update = { git = "https://github.com/crmne/fastframe", rev = "eef40140a09bd362f63dccdb658604dcc3f4216a", features = ["reqwest"] }
 
+# Local carry (not for upstream): whatsapp-rust's msmsg decrypt picks our
+# LID as the HKDF target sender when <meta> carries none, where
+# whatsmeow/WA Web use our PN, so bot replies never open. The patched
+# tree retries the alternate identity form on AES-GCM failure. Remove
+# once oxidezap/whatsapp-rust carries the fix.
+[patch."https://github.com/oxidezap/whatsapp-rust"]
+whatsapp-rust = { path = "../whatsapp-rust" }
+
 [patch.crates-io]
 # crmne/egui apps-0.37, shared with Spotifast, RekordFlash and TonePush: egui
 # 0.37.0 with right-to-left shaping and glyph clusters from crmne/zapfast#144

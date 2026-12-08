@@ -137,15 +137,31 @@ impl Archive {
         rows.collect()
     }
 
-    /// Raw sticker messages, newest first, to find a sticker's CDN references.
-    pub fn sticker_message_raws(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
+    /// Raw sticker messages with their chat and id, newest first, to find
+    /// a sticker's CDN references or the sound it arrived with.
+    pub fn sticker_message_rows(&self, limit: usize) -> Result<Vec<(String, String, Vec<u8>)>> {
         let mut statement = self.connection.prepare(
-            "SELECT raw FROM messages
+            "SELECT chat, id, raw FROM messages
              WHERE json_extract(content, '$.kind') = 'sticker' AND raw IS NOT NULL
              ORDER BY timestamp DESC LIMIT ?1",
         )?;
-        let rows = statement.query_map(params![limit as i64], |row| row.get(0))?;
+        let rows = statement.query_map(params![limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
         rows.collect()
+    }
+
+    /// Raw sticker messages, newest first, to find a sticker's CDN references.
+    pub fn sticker_message_raws(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .sticker_message_rows(limit)?
+            .into_iter()
+            .map(|(_, _, raw)| raw)
+            .collect())
     }
 
     /// Marks a change as delivered to the phone, unless a newer one replaced

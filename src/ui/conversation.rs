@@ -1067,7 +1067,10 @@ fn subtitle(app: &App, chat: &Chat) -> (String, Color32) {
     }
     if let Some(presence) = app.presence.get(&chat.id) {
         if presence.online {
-            return ("online".to_owned(), palette.accent);
+            return (
+                crate::i18n::gettext(app.locale, "online").into_owned(),
+                palette.accent,
+            );
         }
         if let Some(seen) = presence.last_seen {
             return (crate::util::last_seen(app.locale, seen), palette.secondary);
@@ -8760,7 +8763,7 @@ fn content(
                 return None;
             }
             if let Some(image) = &card.image {
-                picture(ui, view, message, image, width, None, actions);
+                picture(ui, view, message, image, width, None, None, actions);
                 ui.add_space(4.0);
                 if card.body.is_empty() {
                     return None;
@@ -8795,7 +8798,7 @@ fn content(
             media,
             motion,
         } => {
-            let drawn = picture(ui, view, message, media, width, None, actions);
+            let drawn = picture(ui, view, message, media, width, None, None, actions);
             if let Some(motion) = motion {
                 motion_clip(ui, view, message, motion, drawn, actions);
             }
@@ -8826,8 +8829,28 @@ fn content(
                 )
             }
         }
-        Content::Sticker { media, animated } => {
-            picture(ui, view, message, media, width, Some(*animated), actions);
+        Content::Sticker {
+            media,
+            animated,
+            audio,
+        } => {
+            // While the sticker's sound plays (or sits paused), the
+            // picture follows the sound's position so the two stay in
+            // step; idle, it goes back to animating on hover.
+            let drive = audio.as_ref().and_then(|_| {
+                let status = view.player.status(&message.id);
+                matches!(
+                    status.state,
+                    crate::audio::State::Playing
+                        | crate::audio::State::Paused
+                        | crate::audio::State::Loading
+                )
+                .then_some(status.position)
+            });
+            let drawn = picture(ui, view, message, media, width, Some(*animated), drive, actions);
+            if let Some(audio) = audio {
+                sticker_audio_badge(ui, view, message, audio, drawn, actions);
+            }
             None
         }
         Content::Video {
@@ -10832,6 +10855,10 @@ fn picture(
     media: &Media,
     width: f32,
     sticker: Option<bool>,
+    // Position of the sound driving an audio sticker's picture, when
+    // one is playing or paused; the picture follows it instead of its
+    // own clock.
+    drive: Option<std::time::Duration>,
     actions: &mut Vec<Action>,
 ) -> Rect {
     let palette = view.palette;
@@ -10852,7 +10879,11 @@ fn picture(
             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
             let mut unreadable = false;
             if ui.is_rect_visible(rect) {
-                match animation::frame(ui, path, rect, view.animate && response.hovered()) {
+                let frame = match drive {
+                    Some(position) => animation::frame_at(ui, path, rect, position),
+                    None => animation::frame(ui, path, rect, view.animate && response.hovered()),
+                };
+                match frame {
                     animation::Frame::Ready(texture) => {
                         ui.painter().image(
                             texture.id(),
@@ -11160,6 +11191,54 @@ fn motion_clip(
     }
     if let MediaState::Failed(error) = &motion.state {
         response.on_hover_text(error);
+    }
+}
+
+/// Draws an audio sticker's sound badge in the corner of its picture. A click
+/// plays or pauses the sound, downloading it first.
+fn sticker_audio_badge(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    audio: &crate::model::StickerAudio,
+    picture: Rect,
+    actions: &mut Vec<Action>,
+) {
+    if !ui.is_rect_visible(picture) {
+        return;
+    }
+    let badge = Rect::from_min_size(picture.max - vec2(34.0, 34.0), Vec2::splat(28.0));
+    let response = ui
+        .interact(
+            badge,
+            bubble_id(&view.chat.id, &message.id).with("sticker-audio"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        actions.push(Action::ToggleStickerAudio {
+            chat: view.chat.id.clone(),
+            message: message.id.clone(),
+        });
+    }
+    let status = view.player.status(&message.id);
+    let icon = match &audio.state {
+        MediaState::Downloading => None,
+        MediaState::Failed(_) => Some(Icon::CircleAlert),
+        _ if status.state == crate::audio::State::Loading => None,
+        _ if status.state == crate::audio::State::Playing => Some(Icon::Pause),
+        _ => Some(Icon::Volume2),
+    };
+    ui.painter()
+        .circle_filled(badge.center(), 14.0, Color32::from_black_alpha(140));
+    match icon {
+        Some(icon) => theme::paint_icon(ui, icon, badge, 14.0, Color32::WHITE),
+        None => theme::paint_spinner(ui, badge, 16.0, Color32::WHITE),
+    }
+    if let MediaState::Failed(error) = &audio.state {
+        response.on_hover_text(error);
+    } else {
+        response.on_hover_text(crate::i18n::gettext(view.locale, "Sticker sound"));
     }
 }
 
@@ -14908,6 +14987,7 @@ mod reaction_tests {
             row(Content::Sticker {
                 media: media("image/webp", path, Idle),
                 animated: false,
+                audio: None,
             }),
         ]
     }

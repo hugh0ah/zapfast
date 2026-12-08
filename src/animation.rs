@@ -143,7 +143,15 @@ pub fn frame_with_cache(
     animate: bool,
     scope: egui::Id,
 ) -> Frame {
-    frame_inner(ui, path, rect, animate, scope)
+    frame_inner(ui, path, rect, animate, None, scope)
+}
+
+/// Returns the frame at an externally driven position, for media whose
+/// clock lives elsewhere (an audio sticker's sound): the picture follows
+/// the sound's position instead of its own start time, so the two stay
+/// in step through pauses and restarts.
+pub fn frame_at(ui: &egui::Ui, path: &Path, rect: egui::Rect, position: Duration) -> Frame {
+    frame_inner(ui, path, rect, true, Some(position), egui::Id::unique("default"))
 }
 
 fn frame_inner(
@@ -151,6 +159,7 @@ fn frame_inner(
     path: &Path,
     rect: egui::Rect,
     animate: bool,
+    drive: Option<Duration>,
     scope: egui::Id,
 ) -> Frame {
     // ScrollArea still lays out clipped rows. They must neither start decoders
@@ -284,7 +293,16 @@ fn frame_inner(
                 playing.started = now;
                 playing.animating = true;
             }
-            let elapsed = now.duration_since(playing.started);
+            let elapsed = match drive {
+                // The external clock owns the position; keep `started`
+                // aligned with it so free-running resumes in phase when
+                // the drive ends.
+                Some(position) => {
+                    playing.started = now.checked_sub(position).unwrap_or(now);
+                    position
+                }
+                None => now.duration_since(playing.started),
+            };
             let mut position =
                 Duration::from_nanos((elapsed.as_nanos() % playing.total.as_nanos()) as u64);
             let mut chosen = 0;
@@ -2145,6 +2163,44 @@ mod probe {
 
     /// Decodes the file in `ZAPFAST_MP4_PROBE`:
     /// `ZAPFAST_MP4_PROBE=some.mp4 cargo test --all-features probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a file to look at"]
+    fn probes_the_webp_header_and_image_crate() {
+        let Some(path) = std::env::var_os("ZAPFAST_WEBP_PROBE") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("the file");
+        let head = &bytes[..bytes.len().min(64)];
+        eprintln!("webp_moves(head64) = {}", webp_moves(head));
+        eprintln!("first 32 bytes: {:02x?}", &bytes[..32.min(bytes.len())]);
+        let via_image = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.decode().map_err(|e| e.to_string()));
+        match via_image {
+            Ok(img) => eprintln!("image crate decoded {}x{}", img.width(), img.height()),
+            Err(e) => eprintln!("image crate failed: {e}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a file to look at"]
+    fn decodes_the_webp_named_by_the_environment() {
+        let Some(path) = std::env::var_os("ZAPFAST_WEBP_PROBE") else {
+            return;
+        };
+        let started = Instant::now();
+        let decoded = decode_webp(Path::new(&path), MAX_FRAMES).expect("decodes as webp");
+        eprintln!(
+            "{} frames of {:?}, first delay {:?}, in {:?}",
+            decoded.frames.len(),
+            decoded.frames[0].0.size,
+            decoded.frames[0].1,
+            started.elapsed()
+        );
+        assert!(!decoded.frames.is_empty());
+    }
+
     #[test]
     #[ignore = "needs a file to look at"]
     fn decodes_the_file_named_by_the_environment() {

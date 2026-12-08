@@ -1,0 +1,38 @@
+name: Build Windows binary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: zapfast
+      # The patched whatsapp-rust this fork builds against (Cargo.toml
+      # carries it as a path patch at ../whatsapp-rust).
+      - uses: actions/checkout@v7
+        with:
+          repository: hugh0ah/whatsapp-rust
+          ref: zapfast-parallel/full
+          path: whatsapp-rust
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build
+        working-directory: zapfast
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: zapfast-windows-x86_64
+          path: zapfast/target/x86_64-pc-windows-msvc/release/zapfast.exe
+          if-no-files-found: error

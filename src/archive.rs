@@ -1245,6 +1245,23 @@ impl Archive {
         Ok(false)
     }
 
+    /// Returns whether the sticker's updated sound path was actually written.
+    pub fn put_sticker_audio_path(
+        &self,
+        chat: &str,
+        id: &str,
+        path: Option<&Path>,
+    ) -> Result<bool> {
+        let Some(mut message) = self.message(chat, id)? else {
+            return Ok(false);
+        };
+        if let Content::Sticker { audio, .. } = &mut message.content {
+            audio.get_or_insert_default().path = path.map(Path::to_path_buf);
+            return self.set_content(chat, id, &message.content, message.edited);
+        }
+        Ok(false)
+    }
+
     /// Returns all recorded motion clip paths.
     pub fn motion_paths(&self) -> Result<Vec<(String, String, PathBuf)>> {
         let mut statement = self.connection.prepare(
@@ -1847,6 +1864,50 @@ impl Archive {
         Ok(messages)
     }
 
+    /// Ids and timestamps of our own messages in a chat, newest first,
+    /// without loading their contents. The bot-secret fallback walks
+    /// these to find candidate parent secrets.
+    pub fn own_message_ids(&self, chat: &str, limit: usize) -> Result<Vec<(String, i64)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, timestamp FROM messages
+             WHERE chat = ?1 AND from_me = 1
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![chat, limit as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        rows.collect()
+    }
+
+    /// The message that carried this exact sticker file with a sound,
+    /// and the sound's downloaded path when it has one. Lets a re-send
+    /// of the sticker carry its sound along.
+    pub fn sticker_audio_source(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(String, String, Option<PathBuf>)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, json_extract(content, '$.audio.path') FROM messages
+             WHERE json_extract(content, '$.kind') = 'sticker'
+               AND json_extract(content, '$.media.path') = ?1
+               AND json_extract(content, '$.audio') IS NOT NULL
+             ORDER BY timestamp DESC LIMIT 1",
+        )?;
+        let row = statement.query_row(params![path.to_string_lossy()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.map(PathBuf::from),
+            ))
+        });
+        match row {
+            Ok(found) => Ok(Some(found)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Searches one chat, optionally inside a Unix-second range (`from`
     /// inclusive, `until` exclusive). Same fields as the global search.
     ///
@@ -2116,6 +2177,92 @@ impl Archive {
             .prepare("SELECT chat, id, raw FROM messages WHERE raw IS NOT NULL")?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
+    }
+
+    /// View-once placeholders filed without a raw body (the fanout carried
+    /// no keys), newest first: (chat, id, timestamp, from_me). These are
+    /// the rows a history batch from the phone can still fill in.
+    pub fn view_once_placeholders(&self) -> Result<Vec<(String, String, i64, bool)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT chat, id, timestamp, from_me FROM messages
+             WHERE raw IS NULL AND json_valid(content)
+             AND json_extract(content, '$.kind') = 'phoneonly'
+             AND json_extract(content, '$.view_once') = 1
+             ORDER BY timestamp DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        rows.collect()
+    }
+
+    /// The first message in a chat after `timestamp`, as a history anchor:
+    /// (id, from_me, timestamp). A batch asked for before this anchor
+    /// includes everything up to it, a placeholder at `timestamp` among
+    /// them. Local-only entries (call log, timers) are skipped: the
+    /// phone never held them and cannot anchor on them.
+    pub fn message_after(
+        &self,
+        chat: &str,
+        timestamp: i64,
+    ) -> Result<Option<(String, bool, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, from_me, timestamp FROM messages
+                 WHERE chat = ?1 AND timestamp > ?2
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp ASC LIMIT 1",
+                params![chat, timestamp],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The newest message in a chat, as a history anchor: (id, from_me,
+    /// timestamp). Local-only entries are skipped, as in
+    /// [`Self::message_after`].
+    pub fn newest_message(&self, chat: &str) -> Result<Option<(String, bool, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, from_me, timestamp FROM messages
+                 WHERE chat = ?1
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp DESC LIMIT 1",
+                params![chat],
+                |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The first incoming message in a chat after `timestamp`, as a
+    /// history anchor: (id, timestamp). An incoming message's id is the
+    /// peer's, minted on their phone and filed on ours under the same
+    /// spelling, so the phone's anchor lookup finds it; an own message
+    /// sent from a companion may be filed on the phone under another
+    /// key and answer with an empty batch.
+    pub fn incoming_message_after(
+        &self,
+        chat: &str,
+        timestamp: i64,
+    ) -> Result<Option<(String, i64)>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT id, timestamp FROM messages
+                 WHERE chat = ?1 AND timestamp > ?2 AND from_me = 0
+                 AND id NOT LIKE 'zapfast-call-%' AND id NOT LIKE 'zapfast-timer-%'
+                 ORDER BY timestamp ASC LIMIT 1",
+                params![chat, timestamp],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Video messages with their raw protobuf.
@@ -6776,6 +6923,7 @@ mod sticker_tests {
                     state: MediaState::Idle,
                 },
                 animated: false,
+                audio: None,
             },
             status: Delivery::None,
             delivered_at: None,
@@ -7230,6 +7378,7 @@ mod media_path_tests {
                 Content::Sticker {
                     media: media(),
                     animated: false,
+                    audio: None,
                 },
             ),
             (

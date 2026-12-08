@@ -47,6 +47,10 @@ impl Worker {
                 UsyncProtocolResult, UsyncQuery, UsyncUser,
             };
             let asked = jids.len();
+            let asked_ids: Vec<String> = jids
+                .iter()
+                .map(|jid| jid.to_non_ad().to_string())
+                .collect();
             let query = match UsyncQuery::new(
                 UsyncMode::Query,
                 UsyncContext::Interactive,
@@ -71,7 +75,7 @@ impl Worker {
                     return;
                 }
             };
-            let names: Vec<(String, String)> = response
+            let mut names: Vec<(String, String)> = response
                 .users
                 .iter()
                 .filter_map(|user| {
@@ -84,6 +88,47 @@ impl Worker {
                     }
                 })
                 .collect();
+            if names.len() < asked {
+                // USync's bot protocol names third-party bots; first-party
+                // assistants are named by the bot directory plus the profile
+                // MEX operation WhatsApp Web uses. Counts only in the log.
+                let named: std::collections::HashSet<&str> =
+                    names.iter().map(|(id, _)| id.as_str()).collect();
+                let missing: Vec<&str> = asked_ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|id| !named.contains(id))
+                    .collect();
+                match client.bots().list().await {
+                    Ok(list) => {
+                        let entries = list.flatten();
+                        let mut profiles = 0usize;
+                        for entry in &entries {
+                            let id = entry.jid.to_non_ad().to_string();
+                            if !missing.contains(&id.as_str()) {
+                                continue;
+                            }
+                            if let Some(name) =
+                                bot_profile_name(&client, &entry.persona_id).await
+                            {
+                                profiles += 1;
+                                names.push((id, name));
+                            } else if let Some(title) = &entry.card_title
+                                && !title.trim().is_empty()
+                            {
+                                names.push((id, title.clone()));
+                            }
+                        }
+                        log::info!(
+                            "bot names: directory listed {} bots, {profiles} profiles named",
+                            entries.len()
+                        );
+                    }
+                    Err(error) => {
+                        log::info!("bot names: directory unavailable: {error}");
+                    }
+                }
+            }
             log::info!("bot names: {} of {asked} named", names.len());
             let _ = commands.send(Command::BotNames {
                 generation,
@@ -121,6 +166,27 @@ impl Worker {
             }
         }
     }
+}
+
+/// One bot's display name from the profile MEX operation, by persona id.
+async fn bot_profile_name(client: &Client, persona_id: &str) -> Option<String> {
+    use whatsapp_rust::mex_operation;
+    use whatsapp_rust::wacore::iq::mex_operations::fetch_bot_profiles_gql;
+    let mut variables = fetch_bot_profiles_gql::Variables::default();
+    variables.ids = Some(persona_id.to_owned());
+    let request = mex_operation!(fetch_bot_profiles_gql).request(variables);
+    let response = client.mex().execute(request).await.ok()?;
+    let data = response.data?;
+    let parsed: fetch_bot_profiles_gql::Response = serde_json::from_value(data).ok()?;
+    parsed
+        .xfb_fetch_genai_personas?
+        .into_iter()
+        .find_map(|persona| {
+            persona
+                .latest_published_version_for_viewer
+                .and_then(|version| version.name)
+        })
+        .filter(|name| !name.trim().is_empty())
 }
 
 /// Whether a chat is a bot's still showing no name from its profile: none,
