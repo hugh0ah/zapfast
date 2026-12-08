@@ -21942,6 +21942,61 @@ mod tests {
         assert_eq!(thumbnail_of(&message), p.thumbnail);
     }
 
+    /// Accented text survives the outgoing path byte for byte.
+    ///
+    /// Regression test for the round-8 UTF-8 report: a test message sent
+    /// to the bot chat showed up as `conexiÃ³n` instead of `conexión`,
+    /// the classic double encoding of `ó` (UTF-8 bytes C3 B3 read as
+    /// Windows-1252 and re-encoded as UTF-8). The misread happened
+    /// before the text reached the application, in the tower harness
+    /// script that types the message (`send-test-read.ps1`, UTF-8
+    /// without BOM, read by Windows PowerShell 5.1 as Windows-1252);
+    /// the sibling scripts already carry the `$([char]0xF3)`
+    /// workaround for exactly that. This test pins the application
+    /// side: the composed `String` goes into the protobuf unchanged,
+    /// the wire bytes carry each accented letter once as UTF-8, and
+    /// decoding them gives the same `String` back, so a future change
+    /// here cannot silently reintroduce the symptom.
+    #[test]
+    fn outgoing_text_keeps_accents_as_utf8() {
+        for text in [
+            "Hola Muse, prueba de conexión desde Zap Fast",
+            "conexión, niño, pingüino",
+        ] {
+            let message = outgoing_text(text.into(), None, &[]);
+            let bytes = message.encode_to_vec();
+            // "ó" is C3 B3 on the wire, never the double-encoded
+            // C3 83 C2 B3 of "Ã³".
+            assert!(
+                bytes.windows(2).any(|pair| pair == [0xC3, 0xB3]),
+                "ó missing from the wire bytes for {text:?}"
+            );
+            assert!(
+                !bytes.windows(4).any(|quad| quad == [0xC3, 0x83, 0xC2, 0xB3]),
+                "double-encoded ó on the wire for {text:?}"
+            );
+            let decoded = wa::Message::decode_from_slice(&bytes).expect("decode");
+            assert_eq!(decoded.conversation.as_deref(), Some(text));
+            assert_eq!(classify(&decoded), Some(Content::text(text)));
+        }
+    }
+
+    /// An incoming message with accents reads verbatim.
+    #[test]
+    fn incoming_text_with_accents_reads_verbatim() {
+        use whatsapp_rust::prelude::MessageField;
+        let mut proto = wa::Message::default();
+        proto.extended_text_message = MessageField::some({
+            let mut proto = wa::message::ExtendedTextMessage::default();
+            proto.text = Some("conexión, niño, pingüino".into());
+            proto
+        });
+        assert_eq!(
+            classify(&proto),
+            Some(Content::text("conexión, niño, pingüino"))
+        );
+    }
+
     #[test]
     fn outgoing_preview_keeps_quote_and_mentions() {
         let mentions = vec![
