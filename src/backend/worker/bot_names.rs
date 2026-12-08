@@ -1,11 +1,12 @@
 //! Names of AI bots' chats.
 //!
 //! A chat with an AI bot (Meta AI, or an agent such as Muse) lives under an
-//! `@bot` id: no contact names it, and its replies may carry no push name,
-//! so the list could only call it "Unknown" (#1243). WhatsApp gives a bot's
-//! name in its profile, read through USync's bot protocol. Each bot chat
-//! still showing its bare id asks once a session; a failure waits for the
-//! next connection.
+//! `@bot` id, and its replies may carry no push name, so the list could only
+//! call it "Unknown" (#1243). WhatsApp gives a bot's name in its profile,
+//! read through USync's bot protocol. A bot saved in the phone's contacts
+//! keeps its saved name instead: the address book outranks the profile.
+//! Each bot chat still showing its bare id asks once a session; a failure
+//! waits for the next connection.
 
 use super::*;
 
@@ -139,7 +140,9 @@ impl Worker {
     }
 
     /// Files the names the bot profiles gave. A failed query is asked again
-    /// on the next connection.
+    /// on the next connection. A bot saved in the phone's contacts keeps its
+    /// saved name: the address book outranks the profile, so a profile
+    /// saying "Muse" never renames a bot saved as "Jarvis".
     pub(super) fn bot_names(
         &mut self,
         generation: u64,
@@ -153,9 +156,14 @@ impl Worker {
             self.bot_names_asked.clear();
             return;
         }
+        let mut kept = 0usize;
         for (id, name) in names {
             let name = name.trim();
             if name.is_empty() || !crate::model::is_bot(&id) {
+                continue;
+            }
+            if self.contact_full_name(&id).is_some() {
+                kept += 1;
                 continue;
             }
             let Ok(Some(chat)) = self.archive.chat(&id) else {
@@ -164,6 +172,9 @@ impl Worker {
             if chat.name != name && self.archive.rename_chat(&id, name).is_ok() {
                 self.emit_chat(&id);
             }
+        }
+        if kept > 0 {
+            log::info!("bot names: {kept} kept their saved contact name over the profile name");
         }
     }
 }
@@ -256,5 +267,59 @@ mod tests {
         worker.bot_names_asked.insert("1@bot".to_owned());
         worker.bot_names(worker.privacy_generation, Vec::new(), true);
         assert!(worker.bot_names_asked.is_empty());
+    }
+
+    /// A bot saved in the phone's contacts as "Jarvis" keeps that name: the
+    /// profile name "Muse" never overwrites it, a contact arriving after
+    /// the profile renames the chat to the saved name, and a push name
+    /// arriving with a message does not turn it back.
+    #[tokio::test]
+    async fn a_saved_contact_name_beats_the_bot_profile_name() {
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        let bot = "1807000000000001@bot";
+        worker.ensure_chat(bot, Some("Meta AI"));
+        assert_eq!(
+            worker.archive.chat(bot).unwrap().unwrap().name,
+            "~Meta AI"
+        );
+        // The profile names it Muse while no contact is saved.
+        let generation = worker.privacy_generation;
+        worker.bot_names(
+            generation,
+            vec![(bot.to_owned(), "Muse".to_owned())],
+            false,
+        );
+        assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Muse");
+        // The phone then syncs the saved contact: the chat takes Jarvis.
+        worker.contacts.insert(
+            bot.to_owned(),
+            crate::model::Contact {
+                id: bot.to_owned(),
+                full_name: Some("Jarvis".to_owned()),
+                first_name: None,
+                push_name: Some("Meta AI".to_owned()),
+            },
+        );
+        worker.refresh_chat_name(bot);
+        assert_eq!(
+            worker.archive.chat(bot).unwrap().unwrap().name,
+            "Jarvis"
+        );
+        // A later profile answer must not rename it back.
+        worker.bot_names(
+            generation,
+            vec![(bot.to_owned(), "Muse".to_owned())],
+            false,
+        );
+        assert_eq!(
+            worker.archive.chat(bot).unwrap().unwrap().name,
+            "Jarvis"
+        );
+        // Nor does a push name arriving with a message.
+        worker.ensure_chat(bot, Some("Meta AI"));
+        assert_eq!(
+            worker.archive.chat(bot).unwrap().unwrap().name,
+            "Jarvis"
+        );
     }
 }
