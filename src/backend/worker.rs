@@ -1360,6 +1360,8 @@ pub async fn run(
         wasa_recovery_fired: false,
         view_once_steps: HashMap::new(),
         view_once_pending: HashMap::new(),
+        view_once_exhausted: HashSet::new(),
+        view_once_empty_batches: HashMap::new(),
         older_warned: HashSet::new(),
         pending_avatars: HashMap::new(),
         channel_pictures: Default::default(),
@@ -2119,15 +2121,27 @@ struct Worker {
     /// that lack a root secret, then falls back to the bot-invocation
     /// anchor secret for the Muse chat when the resync delivers nothing.
     wasa_recovery_fired: bool,
-    /// Which anchor the view-once sweep tries next per chat: a batch
-    /// that comes back empty advances the ladder (incoming-after,
-    /// newest, the placeholder itself, oldest), a filled placeholder
-    /// clears it. Session-only; a restart starts over.
+    /// Which anchor the view-once sweep tries next per chat: 0 is the
+    /// first incoming message after the placeholder, 1 the newest
+    /// message. A batch that comes back unfilled advances the ladder,
+    /// a filled placeholder clears it. The placeholder itself (or
+    /// anything older) can never anchor a batch that includes it:
+    /// history pages backwards from the anchor, without it. Session-
+    /// only; a restart starts over.
     view_once_steps: HashMap<ChatId, u8>,
     /// Chats with a view-once ask in flight, with the placeholder it
     /// is chasing (id, timestamp, from_me), so the answering batch can
     /// advance the ladder and re-ask at once.
     view_once_pending: HashMap<ChatId, (String, i64, bool)>,
+    /// Chats whose view-once ladder is spent for this session: both
+    /// anchors failed, or the phone served three empty batches in a
+    /// row for the chat. The sweep skips them; a restart starts the
+    /// ladder over, which is the next chance the phone gets.
+    view_once_exhausted: HashSet<ChatId>,
+    /// Consecutive batches that served no entries at all for a chat
+    /// with a view-once ask in flight. A batch that serves anything
+    /// resets it; three in a row exhaust the chat (see above).
+    view_once_empty_batches: HashMap<ChatId, u8>,
     /// Chats already told that the phone did not answer; cleared when the
     /// phone sends that chat's history or the link reconnects.
     older_warned: HashSet<ChatId>,
@@ -3492,18 +3506,18 @@ impl Worker {
         (chat.to_owned(), form)
     }
 
-    /// Asks the phone for the history batch that should carry one
-    /// view-once placeholder, at the chat's current ladder step. The
-    /// phone answers some chats' asks with an empty batch and serves
-    /// others in full, under every anchor form tried so far; which
-    /// anchor a chat needs is not knowable in advance, so the ladder
-    /// climbs per chat: first incoming message after the placeholder,
-    /// then the newest message, then the placeholder itself, then the
-    /// oldest (the classic paging anchor, which at least proves
-    /// whether the phone serves the chat at all). A batch that fills
-    /// nothing advances the ladder and re-asks at once; a fill clears
-    /// it. An empty-id ask is never answered, so every rung names a
-    /// real message.
+    /// Asks the phone for the history batch that can include a
+    /// view-once placeholder, and climbs the anchor ladder per chat:
+    /// first the incoming message after the placeholder, then the
+    /// newest message. The phone answers some chats' asks with an
+    /// empty batch and serves others in full, under every anchor form
+    /// tried so far; which anchor a chat needs is not knowable in
+    /// advance, so the ladder tries both. The placeholder itself can
+    /// never anchor its own batch — history pages backwards from the
+    /// anchor, without it — so a placeholder that is the newest
+    /// message has no anchor at all, and the ladder is spent for this
+    /// session. An empty-id ask is never answered, so every rung names
+    /// a real message.
     fn ask_view_once(
         &mut self,
         chat: &ChatId,
@@ -3511,25 +3525,17 @@ impl Worker {
         ph_ts: i64,
         ph_from_me: bool,
     ) -> bool {
+        if self.view_once_exhausted.contains(chat) {
+            return false;
+        }
         let step = self.view_once_steps.get(chat).copied().unwrap_or(0);
-        let self_anchor = (ph_id.to_owned(), ph_from_me, ph_ts, "self");
-        let (anchor_id, anchor_from_me, anchor_ts, anchor_form) = match step {
-            1 => match self.archive.newest_message(chat) {
-                Ok(Some((id, from_me, ts))) => (id, from_me, ts, "newest"),
-                _ => self_anchor,
-            },
-            2 => self_anchor,
-            3 => match self.archive.oldest(chat) {
-                Ok(Some(oldest)) => (oldest.id, oldest.from_me, oldest.timestamp, "oldest"),
-                _ => self_anchor,
-            },
-            _ => match self.archive.incoming_message_after(chat, ph_ts) {
-                Ok(Some((id, ts))) => (id, false, ts, "incoming"),
-                _ => match self.archive.message_after(chat, ph_ts) {
-                    Ok(Some((id, from_me, ts))) => (id, from_me, ts, "after"),
-                    _ => self_anchor,
-                },
-            },
+        let Some((anchor_id, anchor_from_me, anchor_ts, anchor_form)) =
+            self.view_once_anchor(chat, ph_id, ph_ts, step)
+        else {
+            // No anchor can include the placeholder (it is the newest
+            // message): the ladder is spent for this session.
+            self.view_once_exhausted.insert(chat.clone());
+            return false;
         };
         let (wire_chat, wire_form) = self.history_wire_chat(chat);
         if !self.request_history_wire(
@@ -3554,6 +3560,68 @@ impl Worker {
         true
     }
 
+    /// The history anchor whose batch can include the placeholder at
+    /// `ph_ts`, for ladder rung `step`: 0 is the first incoming
+    /// message after it (an incoming id is the peer's, minted on
+    /// their phone, so the phone's anchor lookup finds it), falling
+    /// back to any message after it; 1 is the newest message.
+    /// Returns `None` when no anchor can include it — the placeholder
+    /// is the newest message, or the newest message is the placeholder
+    /// itself. Never the placeholder: a batch anchored at it pages
+    /// backwards from it and can never contain it.
+    fn view_once_anchor(
+        &self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        step: u8,
+    ) -> Option<(String, bool, i64, &'static str)> {
+        match step {
+            1 => match self.archive.newest_message(chat) {
+                Ok(Some((id, from_me, ts))) if id != ph_id => {
+                    Some((id, from_me, ts, "newest"))
+                }
+                _ => None,
+            },
+            _ => match self.archive.incoming_message_after(chat, ph_ts) {
+                Ok(Some((id, ts))) => Some((id, false, ts, "incoming")),
+                _ => match self.archive.message_after(chat, ph_ts) {
+                    Ok(Some((id, from_me, ts))) => Some((id, from_me, ts, "after")),
+                    _ => None,
+                },
+            },
+        }
+    }
+
+    /// Advances the chat's anchor ladder after an unfilled batch and
+    /// re-asks at once, unless the ladder is spent: both rungs
+    /// (incoming-after, newest) failed, so the chat is exhausted for
+    /// this session and the next connection's sweep starts over.
+    fn climb_view_once_ladder(
+        &mut self,
+        chat: &ChatId,
+        ph_id: &str,
+        ph_ts: i64,
+        ph_from_me: bool,
+    ) {
+        let step = self.view_once_steps.entry(chat.clone()).or_insert(0);
+        if *step >= 1 {
+            self.view_once_exhausted.insert(chat.clone());
+            log::info!(
+                "view-once ladder spent: chat={:x}; not asking again this session",
+                chat_hash(chat)
+            );
+            return;
+        }
+        *step += 1;
+        let step = *step;
+        log::info!(
+            "view-once batch unfilled: chat={:x} next_step={step}",
+            chat_hash(chat)
+        );
+        self.ask_view_once(chat, ph_id, ph_ts, ph_from_me);
+    }
+
     /// Re-asks the phone for the history around view-once placeholders
     /// filed without a raw body. The ask in `ingest_undecryptable` only
     /// fires when the unavailable fanout lands, so a placeholder filed
@@ -3563,7 +3631,11 @@ impl Worker {
     /// the batch before the anchor includes it and the full message
     /// replaces the placeholder when the phone serves it. Runs on every
     /// connection; the pending-request guard keeps it to one ask per
-    /// chat at a time, and a replaced placeholder leaves the query.
+    /// chat at a time, and a replaced placeholder leaves the query. A
+    /// chat whose ladder is spent (both anchors failed, or three empty
+    /// batches in a row) is skipped until a restart starts the ladder
+    /// over, instead of spending the phone's patience on every
+    /// connection.
     fn sweep_view_once_placeholders(&mut self) {
         // Media older than this is long gone from the servers, and the
         // phone's copy with it once viewed; asking only spends the
@@ -3594,6 +3666,9 @@ impl Worker {
         let mut asks = 0usize;
         for (chat, ph_id, timestamp, ph_from_me) in per_chat.iter().take(SWEEP_CHATS) {
             if self.pending_older.contains_key(chat) {
+                continue;
+            }
+            if self.view_once_exhausted.contains(chat) {
                 continue;
             }
             if self.ask_view_once(chat, ph_id, *timestamp, *ph_from_me) {
@@ -7459,22 +7534,28 @@ impl Worker {
             self.settle_early_receipts(&chat, &id);
         }
         if unavailable == wa_events::UnavailableType::ViewOnce {
-            // The fanout carried no keys, but the phone's history holds
-            // the full message; ask for the batch ending at this
-            // placeholder so it can replace it. The PDO resend asks
-            // for the message itself; this is the fallback for phones
-            // that answer history but not the resend. An empty-id ask
-            // is never answered, so the placeholder itself anchors.
+            // The fanout carried no keys, but the phone's history may
+            // hold the full message. Ask for the batch ending after
+            // the first message after this placeholder, so the batch
+            // can include it: a batch anchored at the placeholder
+            // itself pages backwards from it and can never contain
+            // it. The PDO resend asks for the message itself; this is
+            // the fallback for phones that answer history but not the
+            // resend. If the placeholder is the newest message, no
+            // anchor can include it: ask nothing and leave the PDO
+            // resend as the only recovery.
             if self.pending_older.contains_key(&chat) {
                 log::info!("view-once placeholder filed; history ask skipped (request pending)");
-            } else {
+            } else if let Some((anchor_id, anchor_from_me, anchor_ts, anchor_form)) =
+                self.view_once_anchor(&chat, &id, info.timestamp.timestamp(), 0)
+            {
                 let (wire_chat, _) = self.history_wire_chat(&chat);
                 let asked = self.request_history_wire(
                     chat.clone(),
                     &wire_chat,
-                    id.clone(),
-                    from_me,
-                    info.timestamp.timestamp(),
+                    anchor_id,
+                    anchor_from_me,
+                    anchor_ts,
                     false,
                     true,
                 );
@@ -7483,9 +7564,11 @@ impl Worker {
                         .insert(chat, (id.clone(), info.timestamp.timestamp(), from_me));
                 }
                 log::info!(
-                    "view-once placeholder filed; history ask {}",
+                    "view-once placeholder filed; history ask {} anchor={anchor_form}",
                     if asked { "fired" } else { "not sent (offline)" }
                 );
+            } else {
+                log::info!("view-once placeholder filed; history ask skipped anchor=none");
             }
         }
     }
@@ -8041,6 +8124,10 @@ impl Worker {
                 self.request_group_info(&id, false);
             }
             let count = chat.messages.len();
+            // Entries the phone served in this batch, including ones
+            // with no body: an ask answered with none at all is the
+            // phone serving nothing for this chat.
+            let parsed_entries = chat.diagnostics.entries;
             let mut added = 0;
             let mut repeated = 0;
             let mut removed = 0;
@@ -8200,6 +8287,20 @@ impl Worker {
                 let mut existed = false;
                 let mut live_location_changed = false;
                 let existing = self.archive.message(&id, &row.id).ok().flatten();
+                // A batch answering a view-once ask that carries the
+                // placeholder's own id says whether the phone serves
+                // it at all, and as what: media fills it, a stub
+                // leaves it masked, anything else names the shape.
+                // Only the content's kind is logged, never its body.
+                if let Some((ph_id, _, _)) = self.view_once_pending.get(&id)
+                    && *ph_id == row.id
+                {
+                    log::info!(
+                        "view-once batch: placeholder present content={} chat={:x}",
+                        row.content.kind_name(),
+                        chat_hash(&id)
+                    );
+                }
                 // A transcript already on screen is not paged again, so a
                 // status history moves forward, such as a voice message the
                 // phone played, is sent to it.
@@ -8300,29 +8401,43 @@ impl Worker {
                     chat_hash(&id)
                 );
             }
+            if view_once_filled > 0 {
+                // A fill retires the ladder for this chat, whichever
+                // ask's batch carried it.
+                self.view_once_steps.remove(&id);
+                self.view_once_exhausted.remove(&id);
+                self.view_once_empty_batches.remove(&id);
+            }
             // A sweep ask's batch: a fill clears the chat's anchor
-            // ladder, anything else (empty batch, or one that never
-            // touched the placeholder) climbs to the next anchor and
-            // re-asks at once, so one sweep walks the whole ladder.
+            // ladder (above), anything else climbs to the next anchor
+            // and re-asks at once, so one sweep walks the whole
+            // ladder. A batch that served nothing at all does not
+            // climb: the phone is serving nothing for this chat, so
+            // another anchor would not help either; three such
+            // batches in a row exhaust the chat for this session.
             if !metadata && let Some((ph_id, ph_ts, ph_from_me)) = self.view_once_pending.remove(&id)
             {
                 if view_once_filled > 0 {
-                    self.view_once_steps.remove(&id);
-                } else {
-                    let step = self.view_once_steps.entry(id.clone()).or_insert(0);
-                    let advanced = *step < 3;
-                    *step = (*step + 1).min(3);
-                    let step = *step;
-                    log::info!(
-                        "view-once batch unfilled: chat={:x} next_step={step}",
-                        chat_hash(&id)
-                    );
-                    // The last rung does not re-ask: the ladder is spent
-                    // for this session and the next connection's sweep
-                    // tries the oldest anchor once more.
-                    if advanced {
-                        self.ask_view_once(&id, &ph_id, ph_ts, ph_from_me);
+                    // Cleared above; nothing to climb.
+                } else if parsed_entries == 0 {
+                    let empty = self.view_once_empty_batches.entry(id.clone()).or_insert(0);
+                    *empty += 1;
+                    let empty = *empty;
+                    if empty >= 3 {
+                        self.view_once_exhausted.insert(id.clone());
+                        log::info!(
+                            "view-once batch empty thrice: chat={:x}; not asking again this session",
+                            chat_hash(&id)
+                        );
+                    } else {
+                        log::info!(
+                            "view-once batch empty: chat={:x} strikes={empty}",
+                            chat_hash(&id)
+                        );
                     }
+                } else {
+                    self.view_once_empty_batches.remove(&id);
+                    self.climb_view_once_ladder(&id, &ph_id, ph_ts, ph_from_me);
                 }
             }
             for reaction in chat.reactions {
@@ -20986,6 +21101,283 @@ mod tests {
         );
     }
 
+    /// A view-once photo in its v2 wrapper, as the phone serves it whole.
+    fn view_once_photo() -> wa::Message {
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some({
+            let mut photo = wa::message::ImageMessage::default();
+            photo.mimetype = Some("image/jpeg".into());
+            photo.view_once = Some(true);
+            photo
+        });
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message_v2 = MessageField::some({
+            let mut future = wa::message::FutureProofMessage::default();
+            future.message = MessageField::some(inner);
+            future
+        });
+        wrapped
+    }
+
+    /// Files a view-once placeholder for an unavailable fanout, as
+    /// `ingest_undecryptable` does in vivo: no raw body, no keys.
+    fn file_view_once_placeholder(worker: &mut Worker, chat: &str, id: &str, at: i64) {
+        let info = MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: chat.parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            ..Default::default()
+        };
+        worker.ingest_undecryptable(
+            &info,
+            wa_events::UnavailableType::ViewOnce,
+            wa_events::DecryptFailMode::Show,
+        );
+    }
+
+    /// An incoming text message, for anchoring history after a
+    /// placeholder.
+    fn incoming_text(chat: &str, id: &str, at: i64) -> (Arc<wa::Message>, MessageInfo) {
+        let chat_jid: Jid = chat.parse().unwrap();
+        let info = MessageInfo {
+            id: id.into(),
+            source: MessageSource {
+                chat: chat_jid.clone(),
+                sender: chat_jid,
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
+            ..Default::default()
+        };
+        let mut message = wa::Message::default();
+        message.conversation = Some("later".into());
+        (Arc::new(message), info)
+    }
+
+    /// A history batch for `chat` holding one unrelated text message.
+    fn unrelated_batch(chat: &str) -> ParsedHistory {
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            let mut text = wa::Message::default();
+            text.conversation = Some("unrelated".into());
+            proto.messages = vec![receipt_tests::history_entry(
+                chat,
+                "other",
+                false,
+                None,
+                text,
+                Vec::new(),
+                None,
+            )];
+            proto
+        });
+        ParsedHistory {
+            chats: vec![parsed],
+            push_names: Vec::new(),
+            lids: Vec::new(),
+            stickers: Vec::new(),
+        }
+    }
+
+    /// A history batch for `chat` that served no entries at all.
+    fn empty_batch(chat: &str) -> ParsedHistory {
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            proto.messages = Vec::new();
+            proto
+        });
+        ParsedHistory {
+            chats: vec![parsed],
+            push_names: Vec::new(),
+            lids: Vec::new(),
+            stickers: Vec::new(),
+        }
+    }
+
+    /// A view-once photo the phone serves whole — whether the PDO
+    /// resend or a history batch delivers it — replaces the
+    /// placeholder filed for the unavailable fanout.
+    #[test]
+    fn a_recovered_view_once_photo_replaces_its_placeholder() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(matches!(
+            stored.content,
+            Content::PhoneOnly {
+                view_once: true,
+                ..
+            }
+        ));
+        assert_eq!(worker.archive.raw(chat, "once").unwrap(), None);
+        // The full message, as the PDO resend would deliver it: the
+        // same id, view-once wrapper, image.
+        let info = MessageInfo {
+            id: "once".into(),
+            source: MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: chat.parse().unwrap(),
+                ..Default::default()
+            },
+            timestamp: whatsapp_rust::wacore::time::from_secs(100).unwrap(),
+            ..Default::default()
+        };
+        worker.ingest(&Arc::new(view_once_photo()), &info);
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(
+            matches!(stored.content, Content::Image { .. }),
+            "{:?}",
+            stored.content
+        );
+    }
+
+    /// The anchor ladder never names the placeholder itself: a batch
+    /// anchored at it pages backwards from it and can never contain
+    /// it. A placeholder that is the newest message has no anchor at
+    /// all, and its chat is spent for the session; a later incoming
+    /// message anchors rung 0, the newest message rung 1.
+    #[test]
+    fn view_once_ladder_never_anchors_on_the_placeholder() {
+        let chat = "200@s.whatsapp.net";
+        let chat_id: ChatId = chat.to_owned();
+        // Placeholder is the newest message: no rung has an anchor.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 0), None);
+        assert_eq!(worker.view_once_anchor(&chat_id, "once", 1_000, 1), None);
+        assert!(!worker.ask_view_once(&chat_id, "once", 1_000, false));
+        assert!(worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_pending.contains_key(chat));
+
+        // A later incoming message anchors rung 0; the newest message
+        // (the same one) anchors rung 1.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        let (message, info) = incoming_text(chat, "later", 1_060);
+        worker.ingest(&message, &info);
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 0),
+            Some(("later".to_owned(), false, 1_060, "incoming"))
+        );
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 1),
+            Some(("later".to_owned(), false, 1_060, "newest"))
+        );
+        // Offline the ask goes nowhere, but the chat is not spent: a
+        // later connection can still ask.
+        assert!(!worker.ask_view_once(&chat_id, "once", 1_000, false));
+        assert!(!worker.view_once_exhausted.contains(chat));
+
+        // Only a later own message: rung 0 falls back to it.
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        let (message, info) = receipt_tests::sent_elsewhere(chat, "own-later", 1_060);
+        worker.ingest(&message, &info);
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 0),
+            Some(("own-later".to_owned(), true, 1_060, "after"))
+        );
+    }
+
+    /// A history batch that carries the placeholder's id as full media
+    /// fills it and clears the ladder.
+    #[test]
+    fn view_once_history_batch_fills_the_placeholder_and_clears_the_ladder() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.view_once_steps.insert(chat.to_owned(), 0);
+        let parsed = parse_conversation({
+            let mut proto = wa::Conversation::default();
+            proto.id = chat.into();
+            proto.messages = vec![receipt_tests::history_entry(
+                chat,
+                "once",
+                false,
+                None,
+                view_once_photo(),
+                Vec::new(),
+                None,
+            )];
+            proto
+        });
+        worker.apply_history(
+            ParsedHistory {
+                chats: vec![parsed],
+                push_names: Vec::new(),
+                lids: Vec::new(),
+                stickers: Vec::new(),
+            },
+            false,
+        );
+        let stored = worker.archive.message(chat, "once").unwrap().unwrap();
+        assert!(
+            matches!(stored.content, Content::Image { .. }),
+            "{:?}",
+            stored.content
+        );
+        assert!(!worker.view_once_pending.contains_key(chat));
+        assert!(!worker.view_once_steps.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_empty_batches.contains_key(chat));
+    }
+
+    /// An unfilled batch climbs the ladder (incoming-after, then
+    /// newest); once both rungs fail the chat is spent for the
+    /// session, and the sweep asks it no more.
+    #[test]
+    fn view_once_ladder_climbs_once_then_spends_the_chat() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        // A newer message, so rung 1 has a real anchor.
+        let (message, info) = incoming_text(chat, "newer", 200);
+        worker.ingest(&message, &info);
+        // First unfilled batch: rung 0 fails, climb to rung 1.
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.apply_history(unrelated_batch(chat), false);
+        assert_eq!(worker.view_once_steps.get(chat), Some(&1));
+        assert!(!worker.view_once_pending.contains_key(chat));
+        assert!(!worker.view_once_exhausted.contains(chat));
+        // Second unfilled batch: rung 1 fails, the ladder is spent.
+        worker
+            .view_once_pending
+            .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+        worker.apply_history(unrelated_batch(chat), false);
+        assert!(worker.view_once_exhausted.contains(chat));
+        assert!(!worker.view_once_pending.contains_key(chat));
+    }
+
+    /// Batches that serve nothing at all do not climb the ladder:
+    /// three in a row spend the chat for the session.
+    #[test]
+    fn three_empty_view_once_batches_spend_the_chat() {
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        let chat = "200@s.whatsapp.net";
+        file_view_once_placeholder(&mut worker, chat, "once", 100);
+        for strikes in 1..=3u8 {
+            worker
+                .view_once_pending
+                .insert(chat.to_owned(), ("once".to_owned(), 100, false));
+            worker.apply_history(empty_batch(chat), false);
+            assert_eq!(worker.view_once_steps.get(chat), None);
+            assert_eq!(worker.view_once_empty_batches.get(chat), Some(&strikes));
+            assert_eq!(worker.view_once_exhausted.contains(chat), strikes == 3);
+        }
+    }
+
     #[tokio::test]
     async fn outgoing_view_once_photos_preserve_wire_metadata_and_show_the_photo() {
         let directory = tempfile::tempdir().unwrap();
@@ -23439,6 +23831,8 @@ mod receipt_tests {
             wasa_recovery_fired: false,
             view_once_steps: HashMap::new(),
             view_once_pending: HashMap::new(),
+            view_once_exhausted: HashSet::new(),
+            view_once_empty_batches: HashMap::new(),
             older_warned: HashSet::new(),
             pending_avatars: HashMap::new(),
             channel_pictures: Default::default(),
@@ -23719,7 +24113,7 @@ mod receipt_tests {
         assert_eq!(status(&worker, "new"), Delivery::Read);
     }
 
-    fn sent_elsewhere(chat: &str, id: &str, timestamp: i64) -> (Arc<wa::Message>, MessageInfo) {
+    pub(super) fn sent_elsewhere(chat: &str, id: &str, timestamp: i64) -> (Arc<wa::Message>, MessageInfo) {
         let chat: Jid = chat.parse().unwrap();
         let info = MessageInfo {
             id: id.into(),
@@ -24020,7 +24414,7 @@ mod receipt_tests {
         assert_eq!(parsed.ephemeral_setting_timestamp, Some(1_700_000_000));
     }
 
-    fn history_entry(
+    pub(super) fn history_entry(
         chat: &str,
         id: &str,
         from_me: bool,
