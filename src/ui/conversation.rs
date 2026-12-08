@@ -14,8 +14,8 @@ use crate::app::{App, Conversation, JumpHighlight, KeyScroll, LinkPreviewState, 
 use crate::geo::Spot;
 use crate::markup;
 use crate::model::{
-    Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, LinkPreview, Media, MediaState,
-    Message, PickerTab, Scroll,
+    Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, InfoView, LinkPreview, Media,
+    MediaState, Message, PickerTab, Scroll,
 };
 use crate::theme::{self, Icon, Palette};
 use crate::wallpaper;
@@ -637,7 +637,19 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 if block.clicked() {
-                    app.actions.push(Action::OpenInfo(chat.id.clone()));
+                    // A bot's photo opens its Muse menu, as in the mobile
+                    // app; the name beside it still opens the contact
+                    // info. Anything else opens the info as before.
+                    if crate::model::is_bot(&chat.id)
+                        && block
+                            .interact_pointer_pos()
+                            .is_some_and(|point| avatar.contains(point))
+                    {
+                        app.actions.push(Action::OpenInfo(chat.id.clone()));
+                        app.actions.push(Action::ShowInfo(InfoView::BotMenu));
+                    } else {
+                        app.actions.push(Action::OpenInfo(chat.id.clone()));
+                    }
                 }
                 // The item and the width that has to hold it are measured from
                 // the same localized label: a translation wider than the
@@ -5570,8 +5582,12 @@ pub fn edge_scroll(pointer: f32, top: f32, bottom: f32) -> f32 {
 /// Whether a chat's header offers to call it: a person's chat calls them, a
 /// group's starts a call in the group while group calls are on
 /// (`calls::GROUP_CALLS_ENABLED`). Never the chat with ourselves, a channel or
-/// a broadcast list.
+/// a broadcast list — and never a bot's chat: WhatsApp offers no call to a
+/// bot, and the header showed video and phone icons there.
 pub(crate) fn callable(chat: &crate::model::Chat, me: Option<&str>) -> bool {
+    if crate::model::is_bot(&chat.id) {
+        return false;
+    }
     match chat.kind {
         crate::model::ChatKind::Direct => me != Some(chat.id.as_str()),
         crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
@@ -5593,7 +5609,7 @@ fn call_menu(
     let chat = &view.chat.id;
     let back = match view.chat.kind {
         crate::model::ChatKind::Group => crate::calls::group_calls_enabled(),
-        crate::model::ChatKind::Direct => !group,
+        crate::model::ChatKind::Direct => !group && !crate::model::is_bot(chat),
         _ => false,
     };
     if !back {

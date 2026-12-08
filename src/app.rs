@@ -24885,6 +24885,24 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_photo_opens_the_muse_menu() {
+        use crate::model::InfoView;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "1807055946647697@bot";
+        app.chats.push(Chat::new(chat.into(), "Muse".into()));
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        // The header's photo opens the panel on the Muse menu: OpenInfo
+        // resets the view to the overview, then ShowInfo moves it on.
+        app.apply(Action::OpenInfo(chat.into()), &ctx);
+        app.apply(Action::ShowInfo(InfoView::BotMenu), &ctx);
+        assert_eq!(
+            app.info.as_ref().map(|info| info.view),
+            Some(InfoView::BotMenu)
+        );
+    }
+
+    #[test]
     fn the_info_panel_and_the_search_pane_never_show_together() {
         let mut app = app();
         let ctx = egui::Context::default();

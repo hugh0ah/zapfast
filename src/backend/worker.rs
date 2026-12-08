@@ -5138,6 +5138,15 @@ impl Worker {
         self.contacts.get(id).and_then(Contact::label)
     }
 
+    /// The name saved with the contact, when the phone's address book has
+    /// one: the name that outranks every protocol-given name for this id.
+    fn contact_full_name(&self, id: &str) -> Option<&str> {
+        self.contacts
+            .get(id)
+            .and_then(|contact| contact.full_name.as_deref())
+            .filter(|name| !name.is_empty())
+    }
+
     /// Resolves a name for a quote or mention.
     fn name_for(&self, id: &str) -> Option<String> {
         if self.is_me(id) || id == self.me() {
@@ -5260,7 +5269,7 @@ impl Worker {
         let Ok(Some(chat)) = self.archive.chat(id) else {
             return;
         };
-        if keeps_its_name(&chat) {
+        if self.keeps_its_name(&chat) {
             return;
         }
         let name = self.chat_name(id, None);
@@ -5273,7 +5282,7 @@ impl Worker {
     fn ensure_chat(&mut self, id: &str, push_name: Option<&str>) {
         match self.archive.chat(id) {
             Ok(Some(chat)) => {
-                if !keeps_its_name(&chat) {
+                if !self.keeps_its_name(&chat) {
                     let name = self.chat_name(id, push_name);
                     if name != chat.name {
                         let _ = self.archive.rename_chat(id, &name);
@@ -8063,7 +8072,7 @@ impl Worker {
                         .is_some_and(|chat| chat.group_subject_known);
                 let named_channel = existing
                     .as_ref()
-                    .filter(|known| known.is_channel() && keeps_its_name(known));
+                    .filter(|known| known.is_channel() && self.keeps_its_name(known));
                 let name = match chat.name {
                     // The server's list names a channel; history may not.
                     _ if named_channel.is_some() => named_channel
@@ -13037,6 +13046,12 @@ impl Worker {
             return;
         };
         let commands = self.commands.clone();
+        // A bot's picture query carries its persona id (the bot id plus
+        // "$1"): without it the server may answer nothing for the
+        // assistant, and the chat keeps its initials.
+        let persona = crate::model::is_bot(&id).then(|| {
+            whatsapp_rust::wacore::bot_message::bot_persona_id(id.split('@').next().unwrap_or(""))
+        });
         tokio::spawn(async move {
             let fetched = async {
                 let mut picture = None;
@@ -13053,7 +13068,8 @@ impl Worker {
                         } else {
                             whatsapp_rust::ProfilePictureType::Full
                         };
-                        let request = whatsapp_rust::ProfilePictureRequest::new(target, size);
+                        let request = whatsapp_rust::ProfilePictureRequest::new(target, size)
+                            .persona_id(persona.as_deref());
                         match client
                             .pictures()
                             .lookup(request)
@@ -13073,6 +13089,15 @@ impl Worker {
                     }
                 }
                 let Some(picture) = picture else {
+                    // A bot without a picture is worth a line in the log, not
+                    // a silent pair of initials: the failure is the finding.
+                    if crate::model::is_bot(&id) {
+                        if failed {
+                            log::warn!("no profile picture for the bot chat: the lookup failed");
+                        } else {
+                            log::warn!("the bot chat has no profile picture on WhatsApp");
+                        }
+                    }
                     return if failed {
                         Err("lookup failed".to_owned())
                     } else {
@@ -13087,7 +13112,11 @@ impl Worker {
                     let _ = commands.send(Command::AvatarFetched { id, full, path });
                 }
                 Err(error) => {
-                    log::debug!("no picture for {id} yet: {error}");
+                    if crate::model::is_bot(&id) {
+                        log::warn!("no picture for the bot chat yet: {error}");
+                    } else {
+                        log::debug!("no picture for {id} yet: {error}");
+                    }
                     let _ = commands.send(Command::AvatarFailed {
                         id,
                         full,
@@ -14782,12 +14811,16 @@ fn fallback_name(id: &str) -> String {
 
 /// Whether a chat's stored name outranks one rebuilt from contacts: a group's
 /// subject, or a channel's name from the server. A channel still showing its
-/// bare id may be renamed.
-fn keeps_its_name(chat: &Chat) -> bool {
+/// bare id may be renamed. A bot's name from its profile (`bot_names`) sticks
+/// against a push name, but never against the name saved with the contact:
+/// the phone's address book outranks the bot's own profile, so a bot saved
+/// as "Jarvis" stays Jarvis even after its profile says "Muse".
+fn keeps_its_name(&self, chat: &Chat) -> bool {
     chat.kind == ChatKind::Group
         || (chat.is_channel() && chat.name != fallback_name(&chat.id))
-        // A bot's name from its profile (`bot_names`).
-        || (crate::model::is_bot(&chat.id) && !bot_names::needs_bot_name(chat))
+        || (crate::model::is_bot(&chat.id)
+            && !bot_names::needs_bot_name(chat)
+            && self.contact_full_name(&chat.id).is_none())
 }
 
 /// Normalizes WhatsApp timestamps to seconds.

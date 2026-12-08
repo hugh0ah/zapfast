@@ -2640,6 +2640,10 @@ pub enum InfoView {
     Media(MediaTab),
     /// A group's permissions, for its admins.
     Permissions,
+    /// An AI bot's Muse menu: the panel the mobile app opens when the
+    /// bot's photo is tapped (Ideas, Library, Connectors, Activity,
+    /// New space). Only bot chats show it.
+    BotMenu,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
