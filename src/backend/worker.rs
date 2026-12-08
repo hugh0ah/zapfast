@@ -1094,6 +1094,17 @@ fn sticker_hash(sha256: Option<&[u8]>, enc_sha256: Option<&[u8]>) -> Option<Stri
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// The content hash of a sticker file: its name when it was saved by hash,
+/// as favorites and pack members are, else the hash of its bytes.
+fn sticker_file_hash(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy();
+    if stem.len() == 64 && stem.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(stem.into_owned());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(super::sticker_store::content_hash(&bytes))
+}
+
 /// What a scan does with the commands queued behind it.
 struct BehindASearch {
     /// The newest search typed while the scan ran, dropped when the queue
@@ -14025,7 +14036,15 @@ impl Worker {
         // A sticker that arrived with a sound keeps it when re-sent:
         // find the message that carried this file and, when its sound
         // is not downloaded yet, its keys so the task can fetch it.
-        let audio_source = self.archive.sticker_audio_source(&path).ok().flatten();
+        let mut audio_source = self.archive.sticker_audio_source(&path).ok().flatten();
+        if audio_source.is_none() {
+            // A favorite or pack copy is a different file from the
+            // message's own, so the path lookup above misses: match the
+            // sticker by its content hash instead.
+            if let Some(hash) = sticker_file_hash(&path) {
+                audio_source = self.sticker_audio_source_by_hash(&hash);
+            }
+        }
         let audio_keys = audio_source.as_ref().and_then(|(src_chat, src_id, _)| {
             self.archive
                 .raw(src_chat, src_id)

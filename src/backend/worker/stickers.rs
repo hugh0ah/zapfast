@@ -609,6 +609,43 @@ impl Worker {
             })
     }
 
+    /// The message that carried this sticker with a sound, by content hash,
+    /// and the sound's downloaded file when it has one. A favorite or pack
+    /// copy is a different file from the message's own, so the path lookup
+    /// in `send_sticker` misses it: the hash still names the same sticker.
+    pub(super) fn sticker_audio_source_by_hash(
+        &self,
+        hash: &str,
+    ) -> Option<(String, String, Option<PathBuf>)> {
+        self.archive
+            .sticker_message_rows(REFERENCE_SEARCH)
+            .ok()?
+            .into_iter()
+            .find_map(|(chat, id, raw)| {
+                let message = wa::Message::decode_from_slice(&raw).ok()?;
+                let base = message.get_base_message();
+                let sticker = sticker_of(base)?;
+                let matches =
+                    sticker_hash(sticker.file_sha256.as_deref(), None).as_deref() == Some(hash);
+                if !matches || sticker_audio_of(base).is_none() {
+                    return None;
+                }
+                let audio_path = self
+                    .archive
+                    .message(&chat, &id)
+                    .ok()
+                    .flatten()
+                    .and_then(|message| match message.content {
+                        Content::Sticker {
+                            audio: Some(audio),
+                            ..
+                        } => audio.path,
+                        _ => None,
+                    });
+                Some((chat, id, audio_path))
+            })
+    }
+
     /// Records the phone's copy of a favorite change.
     pub(super) fn favorite_pushed(
         &mut self,
@@ -1214,6 +1251,152 @@ mod tests {
                 Some(hash.as_str())
             );
         }
+    }
+
+    /// A favorite is a different file from the message that carried the
+    /// sticker, so the path lookup misses it: the content hash still
+    /// finds the message and the sound it arrived with.
+    #[test]
+    fn a_favorite_audio_sticker_finds_its_sound_by_content_hash() {
+        use crate::model::{Content, Media, MediaState, StickerAudio};
+        use sha2::{Digest, Sha256};
+
+        let (worker, root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("with sound");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let chat = "a@s.whatsapp.net";
+        let cache_path = root.path().join("cache-sticker.webp");
+        let audio_path = root.path().join("sticker-audio.ogg");
+        std::fs::write(&cache_path, &bytes).expect("writes");
+        std::fs::write(&audio_path, b"sound").expect("writes");
+
+        // The message that carried it, with its sound, wrapped as phones
+        // send it.
+        let mut audio = wa::message::AudioMessage::default();
+        audio.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        audio.direct_path = Some("/v/t62.15575-24/audio.enc".into());
+        audio.media_key = Some(vec![5; 32]);
+        audio.file_enc_sha256 = Some(vec![6; 32]);
+        audio.file_sha256 = Some(vec![7; 32]);
+        audio.file_length = Some(1234);
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.file_sha256 = Some(Sha256::digest(&bytes).to_vec());
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            audio,
+        )));
+        let mut nested = wa::Message::default();
+        nested.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(nested);
+        let mut raw_message = wa::Message::default();
+        raw_message.audio_sticker_message = MessageField::some(wrapper);
+        let raw = raw_message.encode_to_vec();
+
+        let mut message = crate::archive::tests::message(chat, "m1", 100, false);
+        message.content = Content::Sticker {
+            media: Media {
+                mime: "image/webp".into(),
+                size: bytes.len() as u64,
+                width: Some(512),
+                height: Some(512),
+                album: None,
+                path: Some(cache_path),
+                state: MediaState::Idle,
+            },
+            animated: false,
+            audio: Some(StickerAudio {
+                path: Some(audio_path.clone()),
+                state: MediaState::Idle,
+            }),
+        };
+        worker
+            .archive
+            .insert_message(&message, Some(&raw))
+            .expect("inserted");
+
+        // The favorite is a copy in the saved folder, named by its hash.
+        let saved = worker.dirs.saved_sticker_dir();
+        std::fs::create_dir_all(&saved).expect("dirs");
+        let favorite = saved.join(format!("{hash}.webp"));
+        std::fs::write(&favorite, &bytes).expect("writes");
+
+        assert!(
+            worker
+                .archive
+                .sticker_audio_source(&favorite)
+                .expect("reads")
+                .is_none(),
+            "the path lookup misses a favorite copy"
+        );
+        assert_eq!(
+            worker.sticker_audio_source_by_hash(&hash),
+            Some((chat.to_owned(), "m1".to_owned(), Some(audio_path))),
+            "the hash lookup finds the message and its downloaded sound"
+        );
+        assert_eq!(
+            super::super::sticker_file_hash(&favorite).as_deref(),
+            Some(hash.as_str()),
+            "a hash-named file reads its hash from its name"
+        );
+        assert!(
+            worker
+                .sticker_audio_source_by_hash(&crate::backend::sticker_store::content_hash(
+                    b"another sticker"
+                ))
+                .is_none(),
+            "an unknown hash finds nothing"
+        );
+    }
+
+    /// A sticker message without a sound is never a sound source, even
+    /// when its hash is known.
+    #[test]
+    fn a_silent_sticker_has_no_sound_source_by_hash() {
+        use sha2::{Digest, Sha256};
+
+        let (worker, _root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("silent");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.mimetype = Some("image/webp".to_owned());
+        sticker.file_sha256 = Some(Sha256::digest(&bytes).to_vec());
+        let mut raw_message = wa::Message::default();
+        raw_message.sticker_message = MessageField::some(sticker);
+        let raw = raw_message.encode_to_vec();
+        let message = crate::archive::tests::message("a@s.whatsapp.net", "m1", 100, false);
+        worker
+            .archive
+            .insert_message(&message, Some(&raw))
+            .expect("inserted");
+        assert!(
+            worker.sticker_audio_source_by_hash(&hash).is_none(),
+            "a sticker without audio has no sound to keep"
+        );
+    }
+
+    /// A file that was not saved by hash still hashes by its bytes, and a
+    /// missing file has no hash at all.
+    #[test]
+    fn a_sticker_file_hashes_by_name_or_by_bytes() {
+        let (_worker, root, _events, _commands) = sticker_worker();
+        let bytes = sticker_bytes("picked");
+        let hash = crate::backend::sticker_store::content_hash(&bytes);
+        let named = root.path().join(format!("{hash}.webp"));
+        std::fs::write(&named, b"other bytes").expect("writes");
+        assert_eq!(
+            super::super::sticker_file_hash(&named).as_deref(),
+            Some(hash.as_str()),
+            "the name wins, without reading the file"
+        );
+        let plain = root.path().join("picked.webp");
+        std::fs::write(&plain, &bytes).expect("writes");
+        assert_eq!(
+            super::super::sticker_file_hash(&plain).as_deref(),
+            Some(hash.as_str()),
+            "an unnamed file hashes by its bytes"
+        );
+        assert!(super::super::sticker_file_hash(&root.path().join("missing.webp")).is_none());
     }
 
     /// Bytes standing in for a WebP sticker file, distinct per test.
