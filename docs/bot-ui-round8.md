@@ -47,6 +47,25 @@ belong to other round-8 points (or are already in round 7's merge).
 - **Docs**: `docs/bot-functions-mapping.md` (ported unchanged: the
   per-section evidence for what is and is not replicable) and this file.
 
+## Variant 2 (`feat/variant-2-mediaretry-hybrid`)
+
+- **Native menu pages** (`src/ui/info.rs`, `src/model.rs`): every
+  row now opens a page rendered inside zapfast
+  (`InfoView::BotSection`), and the outbound links to
+  `https://muse.ai` are gone (`MUSE_SITE` and `web_row` removed).
+  Activity shows real local data (link state, live typing or
+  recording, the chat's last 10 messages with time, sender and first
+  line); every other section renders an honest "not available in
+  ZapFast" page. The menu gains a Rename row (the saved name is the
+  header's name) and a Workspaces row.
+- **Name** (`src/app.rs`): the header never shows a bot's push name.
+  `person_name_of` skips push names for bots and tilde-prefixed chat
+  names, so the order is saved contact name, profile name,
+  "AI assistant" — never "~Meta AI". Test:
+  `a_bot_is_never_shown_as_tilde_meta_ai`.
+- **Docs**: `docs/bot-functions-mapping.md` updated (per-section
+  "Native page" notes, Workspaces section, variant-2 tail).
+
 ## What is NOT verified
 
 - No live verification: the name "Jarvis", the real avatar and the
@@ -55,8 +74,9 @@ belong to other round-8 points (or are already in round 7's merge).
   contact for the `@bot` JID, and the picture IQ has to answer with the
   persona id. If the phone never syncs a contact for the bot JID, the
   header falls back to the profile name "Muse", not "Jarvis".
-- Deep links to individual Muse pages are unverified: every web row
-  opens `https://muse.ai` (home page only). No page URL is invented.
+- The native menu pages were not rendered live in this worktree (no
+  install, no captures, per the mission rules); Hugo tests them on
+  the laptop.
 - Verified-badge checkmark next to "Muse" is not drawn: zapfast has
   no verified-badge concept anywhere in its UI.
 - Ideas / Library / Connectors view contents were never verified (no

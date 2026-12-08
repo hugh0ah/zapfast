@@ -2644,6 +2644,28 @@ pub enum InfoView {
     /// bot's photo is tapped (Ideas, Library, Connectors, Activity,
     /// New space). Only bot chats show it.
     BotMenu,
+    /// One page of the bot's Muse menu, rendered natively inside this
+    /// client — never a link to the Muse website. Only bot chats show
+    /// them.
+    BotSection(BotSection),
+}
+
+/// One page of the bot's Muse menu. `Activity` is backed by this
+/// client's own data (the bot chat's messages, the link state); the
+/// rest live in the Muse account, which a WhatsApp client cannot
+/// read, so they render honestly as unavailable rather than
+/// inventing data or opening a browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotSection {
+    Ideas,
+    Library,
+    Connectors,
+    Workspaces,
+    Activity,
+    Subscription,
+    ApprovalHistory,
+    ScheduledTasks,
+    NewSpace,
 }
 
 /// The info panel beside the conversation. It can show a member of the open

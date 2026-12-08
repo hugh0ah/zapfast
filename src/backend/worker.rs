@@ -3575,10 +3575,13 @@ impl Worker {
         self.view_once_pending
             .insert(chat.clone(), (ph_id.to_owned(), ph_ts, ph_from_me));
         // The hash lets the batch lines be matched to this ask without
-        // naming the chat.
+        // naming the chat; the anchor's own hash and from_me flag say
+        // which message the phone must find, so a batch that comes
+        // back empty can be told apart from a wrong anchor.
         log::info!(
-            "view-once ask: chat={:x} anchor={anchor_form} wire={wire_form} step={step}",
-            chat_hash(chat)
+            "view-once ask: chat={:x} anchor={anchor_form} anchor_id={:x} anchor_from_me={anchor_from_me} wire={wire_form} step={step}",
+            chat_hash(chat),
+            chat_hash(&anchor_id),
         );
         true
     }
@@ -3592,6 +3595,15 @@ impl Worker {
     /// is the newest message, or the newest message is the placeholder
     /// itself. Never the placeholder: a batch anchored at it pages
     /// backwards from it and can never contain it.
+    ///
+    /// The own chat holds only our own messages, so an "incoming"
+    /// hit there is an own message filed with the wrong `from_me`
+    /// (LID/PN mismatch at archive time), and the phone — which
+    /// filed it as its own — cannot find it under that flag, so the
+    /// batch comes back empty (seen live 2026-12-08 22:41 CET: the
+    /// ask anchored `incoming` on "A ver a ver" and the phone
+    /// answered 0 entries). Anchor the own chat on the next message
+    /// with `from_me` forced true instead.
     fn view_once_anchor(
         &self,
         chat: &ChatId,
@@ -3602,8 +3614,12 @@ impl Worker {
         match step {
             1 => match self.archive.newest_message(chat) {
                 Ok(Some((id, from_me, ts))) if id != ph_id => {
-                    Some((id, from_me, ts, "newest"))
+                    Some((id, from_me || self.is_me(chat), ts, "newest"))
                 }
+                _ => None,
+            },
+            _ if self.is_me(chat) => match self.archive.message_after(chat, ph_ts) {
+                Ok(Some((id, _from_me, ts))) => Some((id, true, ts, "own")),
                 _ => None,
             },
             _ => match self.archive.incoming_message_after(chat, ph_ts) {
@@ -7626,8 +7642,10 @@ impl Worker {
                         .insert(chat, (id.clone(), info.timestamp.timestamp(), from_me));
                 }
                 log::info!(
-                    "view-once placeholder filed; history ask {} anchor={anchor_form}",
-                    if asked { "fired" } else { "not sent (offline)" }
+                    "view-once placeholder filed; history ask {} anchor={anchor_form} anchor_id={:x} anchor_from_me={anchor_from_me}",
+                    if asked { "fired" } else { "not sent (offline)" },
+                    chat_hash(&anchor_id),
+                    anchor_from_me,
                 );
             } else {
                 self.view_once_waiting.insert(
@@ -21477,6 +21495,31 @@ mod tests {
         );
     }
 
+    /// In the own chat the anchor goes out as from_me: the next
+    /// message there is an own message, and the phone filed it as its
+    /// own, so an anchor filed as incoming (from_me false) comes back
+    /// empty. Seen live 2026-12-08 22:41 CET: the ask anchored
+    /// `incoming` on "A ver a ver" and the phone answered 0 entries.
+    #[test]
+    fn view_once_anchor_in_the_own_chat_goes_out_as_from_me() {
+        let chat = receipt_tests::ME;
+        let chat_id: ChatId = chat.to_owned();
+        let (mut worker, _events, _, _) = receipt_tests::worker();
+        file_view_once_placeholder(&mut worker, chat, "once", 1_000);
+        // The next message, filed as incoming: the misclassification
+        // the live chat showed (an own message under from_me false).
+        let (message, info) = incoming_text(chat, "later", 1_060);
+        worker.ingest(&message, &info);
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 0),
+            Some(("later".to_owned(), true, 1_060, "own"))
+        );
+        assert_eq!(
+            worker.view_once_anchor(&chat_id, "once", 1_000, 1),
+            Some(("later".to_owned(), true, 1_060, "newest"))
+        );
+    }
+
     /// A history batch that carries the placeholder's id as full media
     /// fills it and clears the ladder.
     #[test]
@@ -22781,7 +22824,7 @@ mod receipt_tests {
     use super::*;
     use crate::model::{Content, Delivery, Message};
 
-    const ME: &str = "15550001111@s.whatsapp.net";
+    pub(super) const ME: &str = "15550001111@s.whatsapp.net";
     pub(super) const PEER: &str = "4917663430455@s.whatsapp.net";
     const PEER_LID: &str = "167650256810092@lid";
 

@@ -9,7 +9,9 @@ use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Str
 use egui::{pos2, vec2};
 
 use crate::app::{App, InfoFocus};
-use crate::model::{Action, ChatMedia, Content, Dialog, InfoView, MediaTab, Message, Page};
+use crate::model::{
+    Action, BotSection, ChatMedia, Content, Dialog, InfoView, MediaTab, Message, Page,
+};
 use crate::theme::{self, Icon};
 
 use super::focus::{Stop, TabStop};
@@ -163,6 +165,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
             overview(app, ui, &chat, overlay);
         }
         InfoView::BotMenu => bot_menu(app, ui, &chat, overlay),
+        // Only a bot's chat has the Muse menu's pages; anything else
+        // goes back to the overview.
+        InfoView::BotSection(_) if !crate::model::is_bot(&chat) => {
+            app.actions.push(Action::ShowInfo(InfoView::Overview));
+            overview(app, ui, &chat, overlay);
+        }
+        InfoView::BotSection(section) => bot_section(app, ui, &chat, section),
     }
 }
 
@@ -826,31 +835,36 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
 /// The actions the chat offers, as many per row as fit, centred.
 /// The rows WhatsApp Web lists for an AI bot's chat, in Web's order
 /// (checked against the real Muse chat in WhatsApp Web, 2026-12-08):
-/// Activity, Approval history, Scheduled tasks, Muse subscription. The
-/// ones backed by local data work (starred messages, muting); the rest
-/// name bot-backend pages that no companion protocol exposes, so they
-/// open the Muse website in the browser instead, where those pages live.
-/// The site address is the Muse home page: the deep link to each page is
-/// still to be confirmed with Hugo (TODO bot-ui), so no page address is
-/// invented here. There are deliberately NO Connectors or Workspaces
-/// rows: those sections do not exist in the WhatsApp chat's panel — they
-/// live in the Muse web app — and inventing them here would be false
-/// functionality. Chat style opens the wallpaper page: the closest this
-/// client has to a chat's look, while WhatsApp Web's meaning of it for
-/// bots is confirmed.
+/// Activity, Approval history, Scheduled tasks, Muse subscription. Each
+/// opens a page rendered inside this client: Activity is backed by
+/// local data (the bot chat's messages, the link state); the rest live
+/// in the Muse account, which a WhatsApp client cannot read, so they
+/// say so honestly instead of opening a browser. The rows backed by
+/// local data work (starred messages, muting). Chat style opens the
+/// wallpaper page: the closest this client has to a chat's look, while
+/// WhatsApp Web's meaning of it for bots is confirmed.
 fn bot_rows(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     let locale = app.locale;
     let id = shown.id.as_str();
-    let web: [(Icon, &str); 4] = [
-        (Icon::Clock, "Activity"),
-        (Icon::ListChecks, "Approval history"),
-        (Icon::Calendar, "Scheduled tasks"),
-        (Icon::Tag, "Muse subscription"),
+    let sections: [(Icon, &str, BotSection); 4] = [
+        (Icon::Clock, "Activity", BotSection::Activity),
+        (
+            Icon::ListChecks,
+            "Approval history",
+            BotSection::ApprovalHistory,
+        ),
+        (
+            Icon::Calendar,
+            "Scheduled tasks",
+            BotSection::ScheduledTasks,
+        ),
+        (Icon::Tag, "Muse subscription", BotSection::Subscription),
     ];
-    for (index, (icon, label)) in web.iter().enumerate() {
+    for (index, (icon, label, section)) in sections.iter().enumerate() {
         let label = crate::i18n::gettext(locale, label);
-        if web_row(app, ui, *icon, &label, BOT_STOP + index as u8).clicked() {
-            app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
+        if nav_row(app, ui, *icon, &label, BOT_STOP + index as u8).clicked() {
+            app.actions
+                .push(Action::ShowInfo(InfoView::BotSection(*section)));
         }
     }
     let starred = crate::i18n::gettext(locale, "Starred messages");
@@ -886,13 +900,16 @@ fn bot_rows(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
 
 /// The Muse menu of the mobile app: the dark panel that slides in when
 /// the bot's photo is tapped (Hugo's capture, 2026-12-08 11:44 CET).
-/// Ideas, Library, Connectors, Activity, a divider, New space with the
-/// app's own description underneath, and the bot's photo and name pinned
-/// at the bottom. None of these pages has its data in the companion
-/// protocol — Ideas, the library, connectors and spaces live in the Muse
-/// backend, and activity is its read-only log — so every row opens the
-/// Muse website instead, marked as such, rather than faking the page.
-/// See `docs/bot-functions-mapping.md` for the per-section evidence.
+/// Rename, then Ideas, Library, Connectors, Workspaces, Activity,
+/// Subscription, a divider, New space with the app's own description
+/// underneath, and the bot's photo and name pinned at the bottom.
+/// Every row opens a page rendered inside this client: Activity is
+/// backed by local data (the bot chat's messages, the link state);
+/// the rest live in the Muse account, which a WhatsApp client cannot
+/// read, so they say so honestly instead of opening a browser. The
+/// Rename row is where the saved name is set — the header shows the
+/// saved name, so this is where "Jarvis" is set. See
+/// `docs/bot-functions-mapping.md` for the per-section evidence.
 fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
     let palette = app.palette;
     let locale = app.locale;
@@ -904,23 +921,31 @@ fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
         (Icon::X, crate::i18n::gettext(locale, "Close"))
     };
     header(app, ui, icon, &close, "", Action::CloseInfo, false);
-    let web: [(Icon, &str); 4] = [
-        (Icon::Lightbulb, "Ideas"),
-        (Icon::Shapes, "Library"),
-        (Icon::LayoutGrid, "Connectors"),
-        (Icon::ListChecks, "Activity"),
+    // Rename first: the saved name is the header's name.
+    let rename = crate::i18n::gettext(locale, "Rename");
+    if nav_row(app, ui, Icon::User, &rename, BOT_MENU_STOP).clicked() {
+        app.actions.push(Action::EditContact {
+            id: id.to_owned(),
+            name: name.trim_start_matches('~').to_owned(),
+        });
+    }
+    let sections: [(Icon, &str, BotSection); 7] = [
+        (Icon::Lightbulb, "Ideas", BotSection::Ideas),
+        (Icon::Shapes, "Library", BotSection::Library),
+        (Icon::LayoutGrid, "Connectors", BotSection::Connectors),
+        (Icon::PanelLeft, "Workspaces", BotSection::Workspaces),
+        (Icon::ListChecks, "Activity", BotSection::Activity),
+        (Icon::Tag, "Subscription", BotSection::Subscription),
+        (Icon::CirclePlus, "New space", BotSection::NewSpace),
     ];
-    for (index, (icon, label)) in web.iter().enumerate() {
+    for (index, (icon, label, section)) in sections.iter().enumerate() {
         let label = crate::i18n::gettext(locale, label);
-        if web_row(app, ui, *icon, &label, BOT_MENU_STOP + index as u8).clicked() {
-            app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
+        if nav_row(app, ui, *icon, &label, BOT_MENU_STOP + 1 + index as u8).clicked() {
+            app.actions
+                .push(Action::ShowInfo(InfoView::BotSection(*section)));
         }
     }
     ui.separator();
-    let new_space = crate::i18n::gettext(locale, "New space");
-    if web_row(app, ui, Icon::CirclePlus, &new_space, BOT_MENU_STOP + 4).clicked() {
-        app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
-    }
     // The app's own description, as shown under New space in the capture
     // (Spanish original: "Personaliza tu aplicación. Mantén presionadas
     // las pestañas de arriba para reordenarlas o añade un nuevo espacio
@@ -954,62 +979,163 @@ fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
     });
 }
 
-/// The Muse website, where a bot's activity, approvals, scheduled tasks
-/// and subscription live. Deep links to each page are still to be
-/// confirmed with Hugo (TODO bot-ui).
-const MUSE_SITE: &str = "https://muse.ai";
-
-/// A row that opens a Muse web page in the browser, with a second line
-/// saying the function lives there rather than in this client.
-fn web_row(app: &mut App, ui: &mut egui::Ui, icon: Icon, label: &str, stop: u8) -> egui::Response {
-    let palette = app.palette;
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-    let response = response.tab_stop(Stop::InfoControl(stop));
-    theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, rect, 6.0);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(rect.expand2(vec2(6.0, 0.0)), 6.0, palette.surface_hover);
-        }
-        let tile =
-            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(32.0));
-        ui.painter()
-            .circle_filled(tile.center(), 16.0, palette.accent.gamma_multiply(0.16));
-        theme::paint_icon(ui, icon, tile, 17.0, palette.accent);
-        let note = crate::i18n::gettext(app.locale, "Only on the Muse website");
-        let lines = [
-            widgets::line(
-                ui,
-                label,
-                theme::medium(13.5),
-                palette.text,
-                rect.width() - 70.0,
-                1,
-            ),
-            widgets::line(
-                ui,
-                &note,
-                theme::regular(12.0),
-                palette.dim,
-                rect.width() - 70.0,
-                1,
-            ),
-        ];
-        let total: f32 = lines.iter().map(|line| line.size().y).sum::<f32>() + 2.0;
-        let mut y = rect.center().y - total / 2.0;
-        for line in &lines {
-            line.paint(ui, pos2(tile.right() + 10.0, y), palette.text);
-            y += line.size().y + 2.0;
-        }
-        let chevron = Rect::from_center_size(
-            pos2(rect.right() - 15.0, rect.center().y),
-            Vec2::splat(18.0),
-        );
-        theme::paint_icon(ui, Icon::ChevronRight, chevron, 18.0, palette.dim);
+/// One page of the bot's Muse menu, rendered inside this client. The
+/// header goes back to the menu. Activity is backed by this client's
+/// own data; the rest live in the Muse account, which a WhatsApp client
+/// cannot read, so they say so honestly instead of opening a browser.
+fn bot_section(app: &mut App, ui: &mut egui::Ui, id: &str, section: BotSection) {
+    let locale = app.locale;
+    let title = crate::i18n::gettext(locale, bot_section_title(section));
+    let back = crate::i18n::gettext(locale, "Back");
+    header(
+        app,
+        ui,
+        Icon::ChevronLeft,
+        &back,
+        &title,
+        Action::ShowInfo(InfoView::BotMenu),
+        false,
+    );
+    match section {
+        BotSection::Activity => bot_activity(app, ui, id),
+        _ => bot_unavailable(app, ui, section),
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The title of one page of the bot's Muse menu.
+fn bot_section_title(section: BotSection) -> &'static str {
+    match section {
+        BotSection::Ideas => "Ideas",
+        BotSection::Library => "Library",
+        BotSection::Connectors => "Connectors",
+        BotSection::Workspaces => "Workspaces",
+        BotSection::Activity => "Activity",
+        BotSection::Subscription => "Subscription",
+        BotSection::ApprovalHistory => "Approval history",
+        BotSection::ScheduledTasks => "Scheduled tasks",
+        BotSection::NewSpace => "New space",
+    }
+}
+
+/// The Activity page: what this client actually knows about the bot.
+/// The link state, whether the bot is typing or recording right now,
+/// and the last messages of this chat, newest first. That is the
+/// activity a WhatsApp client can see; the Muse account's own activity
+/// log is not exposed to companions.
+fn bot_activity(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let name = app.display_name(id);
+    let link = match &app.link {
+        crate::backend::LinkStatus::Connected => crate::i18n::gettext(locale, "Connected"),
+        crate::backend::LinkStatus::Connecting | crate::backend::LinkStatus::Starting => {
+            crate::i18n::gettext(locale, "Connecting")
+        }
+        crate::backend::LinkStatus::Unlinked { .. } => crate::i18n::gettext(locale, "Not linked"),
+        crate::backend::LinkStatus::Disconnected { .. } => {
+            crate::i18n::gettext(locale, "Disconnected")
+        }
+        crate::backend::LinkStatus::LoggedOut => crate::i18n::gettext(locale, "Logged out"),
+        crate::backend::LinkStatus::Failed(_) => crate::i18n::gettext(locale, "Connection failed"),
+    };
+    let mut status = link.into_owned();
+    if let Some((_, typer, activity)) = app.typing_in(id).first() {
+        let line = match activity {
+            crate::model::ChatActivity::RecordingAudio => crate::a11y::fill(
+                &crate::i18n::gettext(locale, "{name} is recording audio…"),
+                &[("name", typer.as_str())],
+            ),
+            crate::model::ChatActivity::Typing => crate::a11y::fill(
+                &crate::i18n::gettext(locale, "{name} is typing…"),
+                &[("name", typer.as_str())],
+            ),
+        };
+        status = format!("{status} · {line}");
+    }
+    Frame::new()
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let picture = app.avatar(id);
+                widgets::avatar(ui, &palette, &name, id, 40.0, picture.as_deref());
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    theme::text(ui, &name, theme::semibold(15.0), palette.text);
+                    theme::text(ui, id, theme::regular(12.0), palette.dim);
+                });
+            });
+            ui.add_space(8.0);
+            theme::text(ui, &status, theme::regular(13.0), palette.text);
+            ui.add_space(10.0);
+            let heading = crate::i18n::gettext(locale, "Recent messages");
+            theme::text(ui, &heading, theme::semibold(13.5), palette.text);
+            ui.add_space(4.0);
+            let recent: Vec<&Message> = app.messages.iter().rev().take(10).collect();
+            if recent.is_empty() {
+                let empty = crate::i18n::gettext(locale, "No messages in this chat yet.");
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(empty)
+                            .font(theme::regular(13.0))
+                            .color(palette.secondary),
+                    )
+                    .wrap(),
+                );
+            }
+            for message in recent {
+                let who = if message.from_me {
+                    crate::i18n::gettext(locale, "You").into_owned()
+                } else {
+                    name.clone()
+                };
+                let body = app.message_text(message);
+                let first = body.lines().next().unwrap_or("").trim();
+                let line = format!(
+                    "{} {}: {}",
+                    crate::util::clock(message.timestamp),
+                    who,
+                    first
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(line)
+                            .font(theme::regular(13.0))
+                            .color(palette.text),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+}
+
+/// A menu page whose data lives in the Muse account, not in WhatsApp:
+/// this client cannot read it, so the page says so instead of faking
+/// the content or opening a browser.
+fn bot_unavailable(app: &mut App, ui: &mut egui::Ui, section: BotSection) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let note = match section {
+        BotSection::NewSpace => crate::i18n::gettext(
+            locale,
+            "Spaces cannot be created here. They live in your Muse account, which a WhatsApp client cannot read.",
+        ),
+        _ => crate::i18n::gettext(
+            locale,
+            "Not available in ZapFast. This lives in your Muse account, which a WhatsApp client cannot read.",
+        ),
+    };
+    Frame::new()
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(note)
+                        .font(theme::regular(13.0))
+                        .color(palette.secondary),
+                )
+                .wrap(),
+            );
+        });
 }
 
 fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable: bool) {

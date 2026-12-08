@@ -3235,8 +3235,16 @@ impl App {
         let contact = self.contacts.get(id);
         let present = |name: Option<&str>| name.filter(|name| !name.is_empty()).map(str::to_owned);
         let saved = present(contact.and_then(|contact| contact.full_name.as_deref()));
-        let called = present(contact.and_then(|contact| contact.push_name.as_deref()))
-            .or_else(|| present(hint));
+        // A bot's push name is its underlying model ("Meta AI"), never
+        // its display name: the header must never show "~Meta AI". A
+        // bot is named by its saved contact, its profile (the chat's
+        // stored name), or the generic fallback below.
+        let called = if crate::model::is_bot(id) {
+            None
+        } else {
+            present(contact.and_then(|contact| contact.push_name.as_deref()))
+                .or_else(|| present(hint))
+        };
         // Saved names first, as WhatsApp does; a profile name wears a tilde.
         if let Some(name) = saved.or_else(|| called.map(|name| format!("~{name}"))) {
             return name;
@@ -3253,6 +3261,7 @@ impl App {
         if let Some(chat) = chat.or_else(|| self.chat(id))
             && !chat.name.is_empty()
             && !number_only(&chat.name)
+            && !(crate::model::is_bot(id) && chat.name.starts_with('~'))
         {
             return chat.name.clone();
         }
@@ -27213,6 +27222,41 @@ mod tests {
         assert_eq!(app.display_name("42@lid"), "~Bob");
         app.me = Some("42@lid".into());
         assert_eq!(app.display_name("42@lid"), "You");
+    }
+
+    #[test]
+    fn a_bot_is_never_shown_as_tilde_meta_ai() {
+        let mut app = app();
+        let bot = "1807055946647697@bot";
+        // Only a push name: the underlying model name must not leak
+        // into the header as "~Meta AI".
+        app.contacts.insert(
+            bot.into(),
+            Contact {
+                id: bot.into(),
+                full_name: None,
+                first_name: None,
+                push_name: Some("Meta AI".into()),
+            },
+        );
+        assert_eq!(app.display_name(bot), "AI assistant");
+        // A chat filed under the push name is no better.
+        app.chats.push(Chat::new(bot.into(), "~Meta AI".into()));
+        assert_eq!(app.display_name(bot), "AI assistant");
+        // The profile name files it as Muse.
+        app.chats[0].name = "Muse".into();
+        assert_eq!(app.display_name(bot), "Muse");
+        // And a saved contact name outranks everything.
+        app.contacts.insert(
+            bot.into(),
+            Contact {
+                id: bot.into(),
+                full_name: Some("Jarvis".into()),
+                first_name: None,
+                push_name: Some("Meta AI".into()),
+            },
+        );
+        assert_eq!(app.display_name(bot), "Jarvis");
     }
 
     #[test]

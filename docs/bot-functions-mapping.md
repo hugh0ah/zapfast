@@ -22,10 +22,13 @@ Reference material, in order of authority:
 
 Rule for this document: a section is "replicable" only when its data
 arrives through the WhatsApp companion protocol or a public endpoint
-zapfast can already reach. Everything else is marked server-side, with
-the honest bridge being an outbound link to the Muse website
-(`https://muse.ai`, the home page — deep links to individual pages are
-**unverified**, no page URL is invented here).
+zapfast can already reach. Everything else is marked server-side.
+Variant 2 (`feat/variant-2-mediaretry-hybrid`) renders every menu
+page natively inside zapfast (`InfoView::BotSection`): Activity is
+backed by this client's own data, and every other section renders an
+honest "not available in ZapFast" page. No row opens a browser or
+links to the Muse website; no page URL is invented. The earlier
+outbound-link bridge (`https://muse.ai`) is gone in this variant.
 
 ## Mobile menu sections
 
@@ -41,7 +44,9 @@ the honest bridge being an outbound link to the Muse website
   field mentions ideas; the only trace is the feature flag
   `ai_hatch_ideas_enabled` in `wacore/src/iq/abprops.rs` (a gate, not
   data).
-- **Replicable:** no. Bridge: the row opens `https://muse.ai`.
+- **Replicable:** no. Native page (variant 2): the row opens an
+  in-client page stating the section lives in the Muse account and
+  is not available in ZapFast; no outbound link.
 
 ### Biblioteca (Library)
 
@@ -55,7 +60,9 @@ the honest bridge being an outbound link to the Muse website
   `AI_THREAD_DELETE` in `wacore/appstate/src/schemas.rs`), which sync
   pin/rename/delete of WhatsApp AI threads — thread management, not
   the Muse library — so they do not back this view.
-- **Replicable:** no. Bridge: the row opens `https://muse.ai`.
+- **Replicable:** no. Native page (variant 2): the row opens an
+  in-client page stating the section lives in the Muse account and
+  is not available in ZapFast; no outbound link.
 
 ### Conectores (Connectors)
 
@@ -84,11 +91,25 @@ the honest bridge being an outbound link to the Muse website
 - **Replicable:** partially. What works: connect links arriving in
   bot messages are clickable, and linked-accounts metadata is
   readable when a message carries it. A native connectors list with
-  real state is not replicable. Bridge: the row opens
-  `https://muse.ai` (deep link to the connectors page unverified).
+  real state is not replicable. Native page (variant 2): the row
+  opens an in-client page stating the section lives in the Muse
+  account and is not available in ZapFast; no outbound link.
   **Option for Hugo, not implemented silently:** outbound links to
   the `agent.meta.ai/connectors/connect/<service>` pattern are only
   known for Google Drive; other services' URLs are unverified.
+
+### Espacios de trabajo (Workspaces)
+
+- **What it does in the app:** the user's Muse workspaces/spaces
+  (the app's spaces list). Not in the mobile menu capture and not in
+  Web's panel: it is a variant-2 addition so the menu covers the
+  spaces the app shows, in the same place as the other sections.
+- **Data path:** Muse backend. The only protocol trace is the flag
+  `ai_hatch_space_enabled` (and `ai_hatch_space_public_in_app_enabled`)
+  in `wacore/src/iq/abprops.rs`.
+- **Replicable:** no. Native page (variant 2): the row opens an
+  in-client page stating the section lives in the Muse account and
+  is not available in ZapFast; no outbound link.
 
 ### Actividad (Activity)
 
@@ -106,10 +127,14 @@ the honest bridge being an outbound link to the Muse website
   consumer in `whatsapp-rust` — the sync channel exists, but its
   schema is not in the protocol code, so no activity data can be
   read from it.
-- **Replicable:** no native data. Bridge: the row opens
-  `https://muse.ai`. The layout (day sections, icon + title +
-  description + time, no detail on click) is documented here so a
-  future native view can match it if a data source appears.
+- **Replicable:** partly, with local data only (variant 2). The
+  Muse backend's own activity log is still not exposed to
+  companions, but the page shows what this client knows: the link
+  state, whether the bot is typing or recording right now, and the
+  last messages of this chat, newest first, with time, sender and
+  first line. The layout (day sections, icon + title + description
+  + time, no detail on click) is documented above so a future native
+  view can match it if a data source appears.
 
 ### Nuevo espacio (New space)
 
@@ -123,8 +148,9 @@ the honest bridge being an outbound link to the Muse website
 - **Data path:** Muse backend. The only protocol trace is the flag
   `ai_hatch_space_enabled` (and `ai_hatch_space_public_in_app_enabled`)
   in `wacore/src/iq/abprops.rs`.
-- **Replicable:** no (creation needs the backend). Bridge: the row
-  opens `https://muse.ai`.
+- **Replicable:** no (creation needs the backend). Native page
+  (variant 2): the row opens an in-client page stating spaces cannot
+  be created here; no outbound link.
 
 ## WhatsApp Web panel sections (kept in the info panel)
 
@@ -140,7 +166,9 @@ menu. They stay in zapfast's bot info panel, in Web's order.
   approval-adjacent flag is
   `ai_hatch_approval_history_enabled` / `ai_hatch_approval_notification_enabled`
   / `ai_hatch_hitl_approval_in_notification_enable` in abprops).
-- **Replicable:** no. Bridge: row opens `https://muse.ai`.
+- **Replicable:** no. Native page (variant 2): the row opens an
+  in-client page stating the section lives in the Muse account and
+  is not available in ZapFast; no outbound link.
 
 ### Tareas programadas (Scheduled tasks)
 
@@ -153,7 +181,9 @@ menu. They stay in zapfast's bot info panel, in Web's order.
   reminder attached to a message, not the task list. The flag
   `ai_hatch_scheduled_tasks_enabled` gates the feature.
 - **Replicable:** no (list, edit and delete need the backend).
-  Bridge: row opens `https://muse.ai`.
+  Native page (variant 2): the row opens an in-client page stating
+  the section lives in the Muse account and is not available in
+  ZapFast; no outbound link.
 
 ### Suscripción a Muse (Muse subscription)
 
@@ -179,7 +209,9 @@ menu. They stay in zapfast's bot info panel, in Web's order.
     library change (public accessor + watching the prop), which is
     out of this worktree.
 - **Replicable:** not yet — candidates exist but none is verified
-  live. Bridge: row opens `https://muse.ai`.
+  live. Native page (variant 2): the row opens an in-client page
+  stating the section lives in the Muse account and is not available
+  in ZapFast; no outbound link.
 
 ### Controles de datos (Data controls) and Desconectar de Muse
 
@@ -233,3 +265,19 @@ menu. They stay in zapfast's bot info panel, in Web's order.
 - Connectors and spaces are therefore **not** invented as native
   zapfast features: their rows are honest outbound links, and this
   document states per section what is and is not replicable.
+
+## Variant 2 (`feat/variant-2-mediaretry-hybrid`)
+
+- The outbound-link bridge is gone: every menu and panel row opens
+  a page rendered inside zapfast (`InfoView::BotSection`), never a
+  browser. Activity is backed by local data (link state, live
+  typing/recording, the chat's recent messages); every other section
+  renders an honest "not available in ZapFast" page. No `muse.ai`
+  link remains in the bot UI.
+- The menu gains a Rename row (the saved name is the header's name,
+  so that is where "Jarvis" is set) and a Workspaces row; the info
+  panel keeps Web's four rows, now native too.
+- The header never shows the bot's push name: `App::person_name_of`
+  skips push names for bots and tilde-prefixed chat names, so the
+  order is saved contact name, profile name, "AI assistant" — never
+  "~Meta AI". Test: `a_bot_is_never_shown_as_tilde_meta_ai`.
