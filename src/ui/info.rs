@@ -1068,9 +1068,13 @@ fn bot_activity(app: &mut App, ui: &mut egui::Ui, id: &str) {
             theme::text(ui, &status, theme::regular(13.0), palette.text);
             ui.add_space(10.0);
             let heading = crate::i18n::gettext(locale, "Recent messages");
-            theme::text(ui, &heading, theme::semibold(13.5), palette.text);
+            theme::text(ui, heading, theme::semibold(13.5), palette.text);
             ui.add_space(4.0);
-            let recent: Vec<&Message> = app.messages.iter().rev().take(10).collect();
+            let recent: Vec<&Message> = app
+                .conversations
+                .get(id)
+                .map(|conversation| conversation.messages.iter().rev().take(10).collect())
+                .unwrap_or_default();
             if recent.is_empty() {
                 let empty = crate::i18n::gettext(locale, "No messages in this chat yet.");
                 ui.add(

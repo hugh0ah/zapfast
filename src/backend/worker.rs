@@ -3564,7 +3564,7 @@ impl Worker {
         if !self.request_history_wire(
             chat.clone(),
             &wire_chat,
-            anchor_id,
+            anchor_id.clone(),
             anchor_from_me,
             anchor_ts,
             false,
@@ -7631,7 +7631,7 @@ impl Worker {
                 let asked = self.request_history_wire(
                     chat.clone(),
                     &wire_chat,
-                    anchor_id,
+                    anchor_id.clone(),
                     anchor_from_me,
                     anchor_ts,
                     false,
@@ -7645,7 +7645,6 @@ impl Worker {
                     "view-once placeholder filed; history ask {} anchor={anchor_form} anchor_id={:x} anchor_from_me={anchor_from_me}",
                     if asked { "fired" } else { "not sent (offline)" },
                     chat_hash(&anchor_id),
-                    anchor_from_me,
                 );
             } else {
                 self.view_once_waiting.insert(
