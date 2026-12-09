@@ -1183,7 +1183,7 @@ fn activity_panel(app: &mut App, ui: &mut egui::Ui, id: &str) {
             .inner_margin(Margin::symmetric(14, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    theme::text(ui, &label, theme::medium(13.5), palette.secondary);
+                    theme::text(ui, &*label, theme::medium(13.5), palette.secondary);
                     ui.add_space(8.0);
                     ui.add(
                         egui::Label::new(
