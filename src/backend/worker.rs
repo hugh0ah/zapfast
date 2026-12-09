@@ -36,6 +36,7 @@ use whatsapp_rust::wacore::iq::abprops;
 use whatsapp_rust::wacore::msg_secret::OriginalMessageResolver;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::CacheConfig;
+use whatsapp_rust::ClientProfile;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::buffa::Message as _;
 use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
@@ -1072,18 +1073,44 @@ fn device_name() -> String {
     }
 }
 
-/// App version in WhatsApp device-property format.
-fn app_version() -> wa::device_props::AppVersion {
-    let mut parts = env!("CARGO_PKG_VERSION")
-        .split('.')
-        .map(|part| part.parse::<u32>().ok());
-    {
-        let mut proto = wa::device_props::AppVersion::default();
-        proto.primary = parts.next().flatten();
-        proto.secondary = parts.next().flatten();
-        proto.tertiary = parts.next().flatten();
-        proto
+/// The (language, country) pair for the mobile client's `UserAgent`
+/// locale, from the UI locale. WhatsApp's real clients send the phone's
+/// locale; a Spanish user on a companion that claims en/US is a small
+/// inconsistency a server can see.
+fn mobile_locale(locale: crate::i18n::Locale) -> (&'static str, &'static str) {
+    use crate::i18n::Locale::*;
+    match locale {
+        English => ("en", "US"),
+        PortugueseBrazil => ("pt", "BR"),
+        PortuguesePortugal => ("pt", "PT"),
+        German => ("de", "DE"),
+        Spanish => ("es", "ES"),
+        Italian => ("it", "IT"),
+        French => ("fr", "FR"),
+        Russian => ("ru", "RU"),
+        ChineseSimplified => ("zh", "CN"),
+        ChineseTraditional => ("zh", "TW"),
+        Turkish => ("tr", "TR"),
+        Indonesian => ("id", "ID"),
+        Javanese => ("jv", "ID"),
+        Sundanese => ("su", "ID"),
+        Dutch => ("nl", "NL"),
+        Polish => ("pl", "PL"),
     }
+}
+
+/// The login profile of the mobile companion: an Android phone on a
+/// current OS, with the user's locale. It must agree with the device
+/// props in `start_bot` — a login that claims Android while the
+/// registration says DESKTOP is a contradiction the server can see.
+/// Unlike the props, the profile is sent on every login, so it takes
+/// effect on the next connect with no re-pairing.
+fn mobile_client_profile(locale: crate::i18n::Locale) -> ClientProfile {
+    let (language, country) = mobile_locale(locale);
+    let mut profile = ClientProfile::android("14");
+    profile.locale_language = language.to_string();
+    profile.locale_country = country.to_string();
+    profile
 }
 
 /// Stable sticker hash across messages and the phone's recent list.
@@ -2877,6 +2904,7 @@ impl Worker {
                     None => Event::Chats(chats),
                 });
                 self.emit_labels();
+                self.emit_bot_aliases();
                 self.emit(Event::Drafts(self.archive.drafts().unwrap_or_default()));
             }
             Err(error) => log::warn!("could not list chats: {error}"),
@@ -4287,13 +4315,16 @@ impl Worker {
                 .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new()),
         };
         let bot = builder
-            // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(
-                DevicePropsOverride::new()
-                    .with_os(device_name())
-                    .with_version(app_version())
-                    .with_platform_type(wa::device_props::PlatformType::DESKTOP),
-            )
+            // Variant 1 (mobile companion): announce as a linked Android
+            // phone, so senders encrypt view-once photos for this device.
+            // WhatsApp reads the device props at pairing only, so this
+            // takes effect after unlinking and linking again with a new
+            // QR code; the profile below, sent on every login, does not
+            // need re-pairing. The phone's Linked Devices row will read
+            // roughly "Chrome (Android)" instead of "ZapFast (hostname)".
+            .with_device_props(DevicePropsOverride::android_phone(device_name()))
+            .with_client_profile(mobile_client_profile(self.locale))
+            .with_version((2, 26, 47))
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -5227,10 +5258,15 @@ impl Worker {
             .collect()
     }
 
-    /// Returns the best current chat name.
+    /// Returns the best current chat name. A bot's local alias comes
+    /// first: the reader chose it in this client, over the saved contact
+    /// and the profile.
     fn chat_name(&self, id: &str, push_name: Option<&str>) -> String {
         if id == self.me() {
             return "You".to_owned();
+        }
+        if let Some(alias) = self.bot_alias(id) {
+            return alias;
         }
         if let Some(name) = self
             .contacts
@@ -9758,6 +9794,7 @@ impl Worker {
                 });
             }
             Command::SetGroupName { chat, name } => self.set_group_name(chat, name),
+            Command::SetBotAlias { chat, alias } => self.set_bot_alias(&chat, &alias),
             Command::SetGroupDescription { chat, description } => {
                 self.set_group_description(chat, description);
             }
@@ -14635,10 +14672,13 @@ impl Worker {
     /// bare id may be renamed. A bot's name from its profile (`bot_names`) sticks
     /// against a push name, but never against the name saved with the contact:
     /// the phone's address book outranks the bot's own profile, so a bot saved
-    /// as "Jarvis" stays Jarvis even after its profile says "Muse".
+    /// as "Jarvis" stays Jarvis even after its profile says "Muse". A local
+    /// alias outranks both: a bot the reader renamed keeps its alias against
+    /// the contact and the profile alike.
     fn keeps_its_name(&self, chat: &Chat) -> bool {
         chat.kind == ChatKind::Group
             || (chat.is_channel() && chat.name != fallback_name(&chat.id))
+            || (crate::model::is_bot(&chat.id) && self.bot_alias(&chat.id).is_some())
             || (crate::model::is_bot(&chat.id)
                 && !bot_names::needs_bot_name(chat)
                 && self.contact_full_name(&chat.id).is_none())

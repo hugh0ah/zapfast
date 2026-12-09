@@ -139,10 +139,74 @@ impl Worker {
         });
     }
 
+    /// A bot's local alias, set by the reader in this client: the name
+    /// they chose for the bot, kept in the archive's meta table so it is
+    /// per account and survives restarts. It outranks the saved contact
+    /// and the profile — it is the most recent explicit choice on this
+    /// device.
+    pub(super) fn bot_alias(&self, id: &str) -> Option<String> {
+        let key = format!("bot_alias:{id}");
+        self.archive
+            .meta(&key)
+            .ok()
+            .flatten()
+            .map(|alias| alias.trim().to_owned())
+            .filter(|alias| !alias.is_empty())
+    }
+
+    /// Every stored bot alias, for the interface's name map.
+    pub(super) fn bot_aliases(&self) -> Vec<(String, String)> {
+        let Ok(rows) = self.archive.meta_prefixed("bot_alias:") else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|(key, value)| {
+                let id = key.strip_prefix("bot_alias:")?.to_owned();
+                let alias = value.trim().to_owned();
+                (!alias.is_empty()).then_some((id, alias))
+            })
+            .collect()
+    }
+
+    /// Hands the stored bot aliases to the interface, with the chat list.
+    pub(super) fn emit_bot_aliases(&self) {
+        self.emit(Event::BotAliases(self.bot_aliases()));
+    }
+
+    /// Sets or clears a bot's local alias, renames the chat to it (or back
+    /// to its best name when cleared), and tells the interface. The rename
+    /// is direct: `refresh_chat_name` keeps a chat's stored name, so it
+    /// would keep the old one instead of taking the alias.
+    pub(super) fn set_bot_alias(&mut self, id: &str, alias: &str) {
+        if !crate::model::is_bot(id) {
+            return;
+        }
+        let alias = alias.trim();
+        let key = format!("bot_alias:{id}");
+        let stored = if alias.is_empty() {
+            self.archive.delete_meta(&key)
+        } else {
+            self.archive.set_meta(&key, alias)
+        };
+        if let Err(error) = stored {
+            log::warn!("could not store bot alias: {error}");
+            return;
+        }
+        let name = self.chat_name(id, None);
+        if let Ok(Some(chat)) = self.archive.chat(id)
+            && chat.name != name
+        {
+            let _ = self.archive.rename_chat(id, &name);
+        }
+        self.emit_chat(id);
+        self.emit_bot_aliases();
+    }
+
     /// Files the names the bot profiles gave. A failed query is asked again
     /// on the next connection. A bot saved in the phone's contacts keeps its
     /// saved name: the address book outranks the profile, so a profile
-    /// saying "Muse" never renames a bot saved as "Jarvis".
+    /// saying "Muse" never renames a bot saved as "Jarvis". A local alias
+    /// outranks both.
     pub(super) fn bot_names(
         &mut self,
         generation: u64,
@@ -160,6 +224,9 @@ impl Worker {
         for (id, name) in names {
             let name = name.trim();
             if name.is_empty() || !crate::model::is_bot(&id) {
+                continue;
+            }
+            if self.bot_alias(&id).is_some() {
                 continue;
             }
             if self.contact_full_name(&id).is_some() {
@@ -234,10 +301,7 @@ mod tests {
         assert!(!needs_bot_name(&chat));
         worker.refresh_chat_name(bot);
         worker.ensure_chat(bot, Some("Pushed"));
-        assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "Fixture AI"
-        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Fixture AI");
 
         // A person's chat is never renamed from a bot answer, nor a name
         // from an earlier link applied.
@@ -254,10 +318,84 @@ mod tests {
             false,
         );
         assert_ne!(worker.archive.chat(person).unwrap().unwrap().name, "Bot");
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Fixture AI");
+    }
+
+    /// A local alias outranks the saved contact and the profile: the bot
+    /// keeps it when the contact arrives, when the profile answers, and
+    /// when a push name arrives with a message.
+    #[tokio::test]
+    async fn a_local_alias_beats_the_saved_contact_and_the_profile() {
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        let bot = "1807000000000001@bot";
+        worker.ensure_chat(bot, Some("Meta AI"));
+        let generation = worker.privacy_generation;
+        worker.set_bot_alias(bot, "  Jarvis  ");
+        assert_eq!(worker.bot_alias(bot).as_deref(), Some("Jarvis"));
+        assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
         assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "Fixture AI"
+            worker.bot_aliases(),
+            vec![(bot.to_owned(), "Jarvis".to_owned())]
         );
+        // The phone then syncs the saved contact: the alias still wins.
+        worker.contacts.insert(
+            bot.to_owned(),
+            crate::model::Contact {
+                id: bot.to_owned(),
+                full_name: Some("Jarvis".to_owned()),
+                first_name: None,
+                push_name: Some("Meta AI".to_owned()),
+            },
+        );
+        worker.refresh_chat_name(bot);
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
+        // A later profile answer must not rename it.
+        worker.bot_names(
+            generation,
+            vec![(bot.to_owned(), "Muse".to_owned())],
+            false,
+        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
+        // Nor does a push name arriving with a message.
+        worker.ensure_chat(bot, Some("Meta AI"));
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
+    }
+
+    /// Clearing the alias hands the name back to the saved contact, and
+    /// an empty alias is stored as no alias at all.
+    #[tokio::test]
+    async fn clearing_the_alias_hands_the_name_back_to_the_contact() {
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        let bot = "1807000000000001@bot";
+        worker.ensure_chat(bot, Some("Meta AI"));
+        worker.contacts.insert(
+            bot.to_owned(),
+            crate::model::Contact {
+                id: bot.to_owned(),
+                full_name: Some("Jarvis".to_owned()),
+                first_name: None,
+                push_name: Some("Meta AI".to_owned()),
+            },
+        );
+        worker.refresh_chat_name(bot);
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
+        worker.set_bot_alias(bot, "Muse");
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Muse");
+        worker.set_bot_alias(bot, "   ");
+        assert_eq!(worker.bot_alias(bot), None);
+        assert!(worker.bot_aliases().is_empty());
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
+    }
+
+    /// Only a bot takes an alias: a person's chat is untouched.
+    #[tokio::test]
+    async fn a_persons_chat_cannot_take_a_bot_alias() {
+        let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
+        let person = "4917000000002@s.whatsapp.net";
+        worker.ensure_chat(person, Some("Ada"));
+        worker.set_bot_alias(person, "Not A Bot");
+        assert_eq!(worker.bot_alias(person), None);
+                    assert_eq!(worker.archive.chat(person).unwrap().unwrap().name, "~Ada");
     }
 
     /// A failed query forgets what it asked, so the next connection asks again.
@@ -278,10 +416,7 @@ mod tests {
         let (mut worker, _events, _inbox, _wa) = super::super::receipt_tests::worker();
         let bot = "1807000000000001@bot";
         worker.ensure_chat(bot, Some("Meta AI"));
-        assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "~Meta AI"
-        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "~Meta AI");
         // The profile names it Muse while no contact is saved.
         let generation = worker.privacy_generation;
         worker.bot_names(
@@ -301,25 +436,16 @@ mod tests {
             },
         );
         worker.refresh_chat_name(bot);
-        assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "Jarvis"
-        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
         // A later profile answer must not rename it back.
         worker.bot_names(
             generation,
             vec![(bot.to_owned(), "Muse".to_owned())],
             false,
         );
-        assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "Jarvis"
-        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
         // Nor does a push name arriving with a message.
         worker.ensure_chat(bot, Some("Meta AI"));
-        assert_eq!(
-            worker.archive.chat(bot).unwrap().unwrap().name,
-            "Jarvis"
-        );
+                    assert_eq!(worker.archive.chat(bot).unwrap().unwrap().name, "Jarvis");
     }
 }

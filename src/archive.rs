@@ -3290,6 +3290,23 @@ impl Archive {
         Ok(())
     }
 
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        self.connection
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Every meta value under a key prefix, in key order.
+    pub fn meta_prefixed(&self, prefix: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .connection
+            .prepare("SELECT key, value FROM meta WHERE key LIKE ?1 ORDER BY key")?;
+        let rows = stmt.query_map(params![format!("{prefix}%")], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect()
+    }
+
     /// Clears all archived data during unlinking.
     pub fn clear(&self) -> Result<()> {
         self.connection.execute_batch(

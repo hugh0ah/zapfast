@@ -708,6 +708,12 @@ pub enum Command {
         chat: ChatId,
         name: String,
     },
+    /// Sets a bot's local alias, shown in this client only; empty clears
+    /// it and hands the name back to the contact or the profile.
+    SetBotAlias {
+        chat: ChatId,
+        alias: String,
+    },
     /// Changes a group's description on WhatsApp; empty removes it.
     SetGroupDescription {
         chat: ChatId,
@@ -1413,6 +1419,8 @@ pub enum Event {
         message: Box<Message>,
     },
     Contacts(Vec<Contact>),
+    /// Every stored bot alias, keyed by bot id, sent with the chat list.
+    BotAliases(Vec<(String, String)>),
     /// Message search results with their query, newest first.
     SearchHits {
         query: String,

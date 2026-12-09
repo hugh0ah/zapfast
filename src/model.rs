@@ -2644,6 +2644,25 @@ pub enum InfoView {
     /// bot's photo is tapped (Ideas, Library, Connectors, Activity,
     /// New space). Only bot chats show it.
     BotMenu,
+    /// One of the Muse menu's pages, rendered inside this client: Activity
+    /// from local data, the rest honestly unavailable. Only bot chats
+    /// show it.
+    MusePanel(MusePanelKind),
+}
+
+/// One of the Muse menu's pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MusePanelKind {
+    Ideas,
+    Library,
+    Connectors,
+    Activity,
+    Workspaces,
+    Subscription,
+    /// The approval history WhatsApp Web lists for the bot's chat.
+    Approvals,
+    /// The scheduled tasks WhatsApp Web lists for the bot's chat.
+    Scheduled,
 }
 
 /// The info panel beside the conversation. It can show a member of the open
@@ -3587,6 +3606,17 @@ pub enum Action {
     SetGroupName {
         chat: ChatId,
         name: String,
+    },
+    /// Opens the bot alias editor in the bot menu, starting from the
+    /// current alias (or the bot's name when there is none).
+    EditBotAlias(String),
+    /// Closes the bot alias editor without changing it.
+    CloseBotAlias,
+    /// Sets a bot's local alias, shown in this client only; the editor
+    /// closes. Empty clears it.
+    SetBotAlias {
+        chat: ChatId,
+        alias: String,
     },
     /// Opens the group description editor, holding the current text.
     EditGroupDescription(String),

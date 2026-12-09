@@ -9,7 +9,9 @@ use egui::{Align, Align2, Color32, CornerRadius, Frame, Margin, Rect, Sense, Str
 use egui::{pos2, vec2};
 
 use crate::app::{App, InfoFocus};
-use crate::model::{Action, ChatMedia, Content, Dialog, InfoView, MediaTab, Message, Page};
+use crate::model::{
+    Action, ChatMedia, Content, Dialog, InfoView, MediaTab, Message, MusePanelKind, Page,
+};
 use crate::theme::{self, Icon};
 
 use super::focus::{Stop, TabStop};
@@ -163,6 +165,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, overlay: bool) {
             overview(app, ui, &chat, overlay);
         }
         InfoView::BotMenu => bot_menu(app, ui, &chat, overlay),
+        // The menu's pages, same rule as the menu itself.
+        InfoView::MusePanel(_) if !crate::model::is_bot(&chat) => {
+            app.actions.push(Action::ShowInfo(InfoView::Overview));
+            overview(app, ui, &chat, overlay);
+        }
+        InfoView::MusePanel(kind) => muse_panel(app, ui, &chat, kind, overlay),
     }
 }
 
@@ -826,31 +834,34 @@ fn identity(app: &mut App, ui: &mut egui::Ui, shown: &Shown, overlay: bool) {
 /// The actions the chat offers, as many per row as fit, centred.
 /// The rows WhatsApp Web lists for an AI bot's chat, in Web's order
 /// (checked against the real Muse chat in WhatsApp Web, 2026-12-08):
-/// Activity, Approval history, Scheduled tasks, Muse subscription. The
-/// ones backed by local data work (starred messages, muting); the rest
-/// name bot-backend pages that no companion protocol exposes, so they
-/// open the Muse website in the browser instead, where those pages live.
-/// The site address is the Muse home page: the deep link to each page is
-/// still to be confirmed with Hugo (TODO bot-ui), so no page address is
-/// invented here. There are deliberately NO Connectors or Workspaces
-/// rows: those sections do not exist in the WhatsApp chat's panel — they
-/// live in the Muse web app — and inventing them here would be false
-/// functionality. Chat style opens the wallpaper page: the closest this
-/// client has to a chat's look, while WhatsApp Web's meaning of it for
-/// bots is confirmed.
+/// Activity, Approval history, Scheduled tasks, Muse subscription. Each
+/// opens its page inside this client: Activity is built from local data,
+/// the rest say honestly that the Muse backend behind them is not in
+/// the companion protocol. Nothing here opens the browser. There are
+/// deliberately NO Connectors or Workspaces rows: those sections do not
+/// exist in the WhatsApp chat's panel — they live in the Muse web app —
+/// and inventing them here would be false functionality; they are in
+/// the bot menu instead. Chat style opens the wallpaper page: the
+/// closest this client has to a chat's look, while WhatsApp Web's
+/// meaning of it for bots is confirmed.
 fn bot_rows(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
     let locale = app.locale;
     let id = shown.id.as_str();
-    let web: [(Icon, &str); 4] = [
-        (Icon::Clock, "Activity"),
-        (Icon::ListChecks, "Approval history"),
-        (Icon::Calendar, "Scheduled tasks"),
-        (Icon::Tag, "Muse subscription"),
+    let panels: [(Icon, &str, MusePanelKind); 4] = [
+        (Icon::Clock, "Activity", MusePanelKind::Activity),
+        (
+            Icon::ListChecks,
+            "Approval history",
+            MusePanelKind::Approvals,
+        ),
+        (Icon::Calendar, "Scheduled tasks", MusePanelKind::Scheduled),
+        (Icon::Tag, "Muse subscription", MusePanelKind::Subscription),
     ];
-    for (index, (icon, label)) in web.iter().enumerate() {
+    for (index, (icon, label, kind)) in panels.iter().enumerate() {
         let label = crate::i18n::gettext(locale, label);
-        if web_row(app, ui, *icon, &label, BOT_STOP + index as u8).clicked() {
-            app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
+        if nav_row(app, ui, *icon, &label, BOT_STOP + index as u8).clicked() {
+            app.actions
+                .push(Action::ShowInfo(InfoView::MusePanel(*kind)));
         }
     }
     let starred = crate::i18n::gettext(locale, "Starred messages");
@@ -888,10 +899,10 @@ fn bot_rows(app: &mut App, ui: &mut egui::Ui, shown: &Shown) {
 /// the bot's photo is tapped (Hugo's capture, 2026-12-08 11:44 CET).
 /// Ideas, Library, Connectors, Activity, a divider, New space with the
 /// app's own description underneath, and the bot's photo and name pinned
-/// at the bottom. None of these pages has its data in the companion
-/// protocol — Ideas, the library, connectors and spaces live in the Muse
-/// backend, and activity is its read-only log — so every row opens the
-/// Muse website instead, marked as such, rather than faking the page.
+/// at the bottom. Each row opens its page inside this client: Activity
+/// is built from what this device knows, the rest say honestly that
+/// their data lives in the Muse app and this client has no copy of it.
+/// The pencil beside the bot's name renames it in this client only.
 /// See `docs/bot-functions-mapping.md` for the per-section evidence.
 fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
     let palette = app.palette;
@@ -904,23 +915,22 @@ fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
         (Icon::X, crate::i18n::gettext(locale, "Close"))
     };
     header(app, ui, icon, &close, "", Action::CloseInfo, false);
-    let web: [(Icon, &str); 4] = [
-        (Icon::Lightbulb, "Ideas"),
-        (Icon::Shapes, "Library"),
-        (Icon::LayoutGrid, "Connectors"),
-        (Icon::ListChecks, "Activity"),
+    let panels: [(Icon, &str, MusePanelKind); 6] = [
+        (Icon::Lightbulb, "Ideas", MusePanelKind::Ideas),
+        (Icon::Shapes, "Library", MusePanelKind::Library),
+        (Icon::LayoutGrid, "Connectors", MusePanelKind::Connectors),
+        (Icon::ListChecks, "Activity", MusePanelKind::Activity),
+        (Icon::CirclePlus, "New space", MusePanelKind::Workspaces),
+        (Icon::Tag, "Muse subscription", MusePanelKind::Subscription),
     ];
-    for (index, (icon, label)) in web.iter().enumerate() {
+    for (index, (icon, label, kind)) in panels.iter().enumerate() {
         let label = crate::i18n::gettext(locale, label);
-        if web_row(app, ui, *icon, &label, BOT_MENU_STOP + index as u8).clicked() {
-            app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
+        if nav_row(app, ui, *icon, &label, BOT_MENU_STOP + index as u8).clicked() {
+            app.actions
+                .push(Action::ShowInfo(InfoView::MusePanel(*kind)));
         }
     }
     ui.separator();
-    let new_space = crate::i18n::gettext(locale, "New space");
-    if web_row(app, ui, Icon::CirclePlus, &new_space, BOT_MENU_STOP + 4).clicked() {
-        app.actions.push(Action::OpenUrl(MUSE_SITE.to_owned()));
-    }
     // The app's own description, as shown under New space in the capture
     // (Spanish original: "Personaliza tu aplicación. Mantén presionadas
     // las pestañas de arriba para reordenarlas o añade un nuevo espacio
@@ -943,73 +953,266 @@ fn bot_menu(app: &mut App, ui: &mut egui::Ui, id: &str, overlay: bool) {
                 .wrap(),
             );
         });
-    // The bot's photo and name at the bottom, as in the app.
+    // The bot's photo and name at the bottom, as in the app, with a
+    // pencil to rename it in this client only. The editor follows the
+    // group name editor's shape: the buffer is taken out of the app,
+    // edited locally, and handed back at the end of the frame.
+    let mut alias_edit = app.bot_alias_edit.take();
+    let mut alias_action = None;
     ui.with_layout(egui::Layout::bottom_up(Align::Min), |ui| {
         ui.horizontal(|ui| {
             let picture = app.avatar(id);
             widgets::avatar(ui, &palette, &name, id, 40.0, picture.as_deref());
             ui.add_space(8.0);
-            theme::text(ui, &name, theme::semibold(15.0), palette.text);
+            if let Some(draft) = alias_edit.as_mut() {
+                let field = ui.add(
+                    egui::TextEdit::singleline(draft)
+                        .id(egui::Id::unique("bot-alias-field"))
+                        .hint_text(
+                            egui::RichText::new(name.as_str())
+                                .color(palette.dim)
+                                .font(theme::semibold(15.0)),
+                        )
+                        .font(theme::semibold(15.0))
+                        .text_color(palette.text)
+                        .frame(Frame::NONE)
+                        .desired_width(160.0),
+                );
+                if ui.memory(|memory| memory.focused().is_none()) {
+                    field.request_focus();
+                }
+                let mut submit =
+                    field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                let save = crate::i18n::gettext(locale, "Save name (Enter)");
+                if theme::icon_button(
+                    ui,
+                    Icon::Check,
+                    18.0,
+                    palette.secondary,
+                    palette.accent,
+                    &save,
+                )
+                .tab_stop(Stop::InfoControl(BOT_MENU_STOP + 6))
+                .clicked()
+                {
+                    submit = true;
+                }
+                let cancel = crate::i18n::gettext(locale, "Cancel renaming");
+                if theme::icon_button(ui, Icon::X, 18.0, palette.secondary, palette.text, &cancel)
+                    .tab_stop(Stop::InfoControl(BOT_MENU_STOP + 7))
+                    .clicked()
+                {
+                    alias_action = Some(Action::CloseBotAlias);
+                } else if submit {
+                    let typed = draft.trim().to_owned();
+                    // An unchanged name closes the editor and sends
+                    // nothing; an empty one clears the alias.
+                    alias_action = Some(if typed == name {
+                        Action::CloseBotAlias
+                    } else {
+                        Action::SetBotAlias {
+                            chat: id.to_owned(),
+                            alias: typed,
+                        }
+                    });
+                }
+            } else {
+                theme::text(ui, &name, theme::semibold(15.0), palette.text);
+                let edit = crate::i18n::gettext(locale, "Rename bot");
+                if theme::icon_button(
+                    ui,
+                    Icon::Pencil,
+                    18.0,
+                    palette.secondary,
+                    palette.text,
+                    &edit,
+                )
+                .tab_stop(Stop::InfoControl(BOT_MENU_STOP + 6))
+                .clicked()
+                {
+                    let current = app
+                        .bot_aliases
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| name.clone());
+                    alias_action = Some(Action::EditBotAlias(current));
+                }
+            }
         });
     });
+    app.bot_alias_edit = alias_edit;
+    if let Some(action) = alias_action {
+        app.actions.push(action);
+    }
 }
 
-/// The Muse website, where a bot's activity, approvals, scheduled tasks
-/// and subscription live. Deep links to each page are still to be
-/// confirmed with Hugo (TODO bot-ui).
-const MUSE_SITE: &str = "https://muse.ai";
-
-/// A row that opens a Muse web page in the browser, with a second line
-/// saying the function lives there rather than in this client.
-fn web_row(app: &mut App, ui: &mut egui::Ui, icon: Icon, label: &str, stop: u8) -> egui::Response {
+/// One of the Muse menu's pages, rendered inside this client. Activity
+/// is built from what this device knows — link state and the bot chat's
+/// own messages. Every other page has no source in the companion
+/// protocol, so it says plainly that its data lives in the Muse app and
+/// this client has no copy of it, instead of opening the browser or
+/// inventing data.
+fn muse_panel(app: &mut App, ui: &mut egui::Ui, id: &str, kind: MusePanelKind, overlay: bool) {
+    let locale = app.locale;
     let palette = app.palette;
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-    let response = response.tab_stop(Stop::InfoControl(stop));
-    theme::reveal_focus(&response);
-    theme::focus_outline(ui, response.id, rect, 6.0);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if ui.is_rect_visible(rect) {
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(rect.expand2(vec2(6.0, 0.0)), 6.0, palette.surface_hover);
+    let title = crate::i18n::gettext(locale, muse_panel_title(kind));
+    let (icon, close) = if overlay {
+        (Icon::ChevronLeft, crate::i18n::gettext(locale, "Back"))
+    } else {
+        (Icon::X, crate::i18n::gettext(locale, "Close"))
+    };
+    header(
+        app,
+        ui,
+        icon,
+        &close,
+        &title,
+        Action::ShowInfo(InfoView::BotMenu),
+        false,
+    );
+    match kind {
+        MusePanelKind::Activity => activity_panel(app, ui, id),
+        _ => {
+            let body = crate::i18n::gettext(locale, muse_panel_unavailable(kind));
+            ui.add_space(8.0);
+            Frame::new()
+                .inner_margin(Margin::symmetric(14, 0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(body)
+                                .font(theme::regular(13.5))
+                                .color(palette.secondary),
+                        )
+                        .wrap(),
+                    );
+                });
         }
-        let tile =
-            Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(32.0));
-        ui.painter()
-            .circle_filled(tile.center(), 16.0, palette.accent.gamma_multiply(0.16));
-        theme::paint_icon(ui, icon, tile, 17.0, palette.accent);
-        let note = crate::i18n::gettext(app.locale, "Only on the Muse website");
-        let lines = [
-            widgets::line(
-                ui,
-                label,
-                theme::medium(13.5),
-                palette.text,
-                rect.width() - 70.0,
-                1,
-            ),
-            widgets::line(
-                ui,
-                &note,
-                theme::regular(12.0),
-                palette.dim,
-                rect.width() - 70.0,
-                1,
-            ),
-        ];
-        let total: f32 = lines.iter().map(|line| line.size().y).sum::<f32>() + 2.0;
-        let mut y = rect.center().y - total / 2.0;
-        for line in &lines {
-            line.paint(ui, pos2(tile.right() + 10.0, y), palette.text);
-            y += line.size().y + 2.0;
-        }
-        let chevron = Rect::from_center_size(
-            pos2(rect.right() - 15.0, rect.center().y),
-            Vec2::splat(18.0),
-        );
-        theme::paint_icon(ui, Icon::ChevronRight, chevron, 18.0, palette.dim);
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The panel's title, in the menu's own words.
+fn muse_panel_title(kind: MusePanelKind) -> &'static str {
+    match kind {
+        MusePanelKind::Ideas => "Ideas",
+        MusePanelKind::Library => "Library",
+        MusePanelKind::Connectors => "Connectors",
+        MusePanelKind::Activity => "Activity",
+        MusePanelKind::Workspaces => "Workspaces",
+        MusePanelKind::Subscription => "Muse subscription",
+        MusePanelKind::Approvals => "Approval history",
+        MusePanelKind::Scheduled => "Scheduled tasks",
+    }
+}
+
+/// What the panel says when it has no local source of data: where the
+/// data lives, and that this client has none of it. No links, no
+/// invented endpoints.
+fn muse_panel_unavailable(kind: MusePanelKind) -> &'static str {
+    match kind {
+        MusePanelKind::Ideas => "Ideas live in the Muse app. This client has no copy of them.",
+        MusePanelKind::Library => {
+            "Your library lives in the Muse app. This client has no copy of it."
+        }
+        MusePanelKind::Connectors => {
+            "Connectors live in the Muse app. This client cannot list or change them."
+        }
+        MusePanelKind::Workspaces => {
+            "Spaces live in the Muse app. This client cannot list or create them."
+        }
+        MusePanelKind::Subscription => {
+            "Your Muse subscription lives in the Muse app. This client cannot show it."
+        }
+        MusePanelKind::Approvals => {
+            "Approval history lives in the Muse app. This client has no copy of it."
+        }
+        MusePanelKind::Scheduled => {
+            "Scheduled tasks live in the Muse app. This client cannot list them."
+        }
+        MusePanelKind::Activity => unreachable!("activity has local data"),
+    }
+}
+
+/// Activity from what this device knows: the link state, how many of
+/// the bot chat's messages are on this device, and the latest one's
+/// preview. Labelled as this device's view, never as Muse's own log.
+fn activity_panel(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    let locale = app.locale;
+    let palette = app.palette;
+    let status = match &app.link {
+        crate::backend::LinkStatus::Starting => crate::i18n::gettext(locale, "Starting"),
+        crate::backend::LinkStatus::Unlinked { .. } => crate::i18n::gettext(locale, "Not linked"),
+        crate::backend::LinkStatus::Connecting => crate::i18n::gettext(locale, "Connecting"),
+        crate::backend::LinkStatus::Connected => crate::i18n::gettext(locale, "Connected"),
+        crate::backend::LinkStatus::Disconnected { .. } => {
+            crate::i18n::gettext(locale, "Disconnected")
+        }
+        crate::backend::LinkStatus::LoggedOut => crate::i18n::gettext(locale, "Logged out"),
+        crate::backend::LinkStatus::Failed(_) => crate::i18n::gettext(locale, "Failed"),
+    };
+    let messages = app
+        .conversations
+        .get(id)
+        .map(|conversation| conversation.messages.len().to_string());
+    let latest = app
+        .chat(id)
+        .and_then(|chat| chat.last.as_ref())
+        .map(|last| last.summary.clone())
+        .filter(|summary| !summary.is_empty());
+    let rows: [(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>); 3] = [
+        (
+            crate::i18n::gettext(locale, "Status"),
+            std::borrow::Cow::Borrowed(status.as_ref()),
+        ),
+        (
+            crate::i18n::gettext(locale, "Messages on this device"),
+            messages
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(std::borrow::Cow::Borrowed("—")),
+        ),
+        (
+            crate::i18n::gettext(locale, "Latest"),
+            latest
+                .map(std::borrow::Cow::Owned)
+                .unwrap_or(std::borrow::Cow::Borrowed("—")),
+        ),
+    ];
+    ui.add_space(8.0);
+    for (label, value) in rows {
+        Frame::new()
+            .inner_margin(Margin::symmetric(14, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    theme::text(ui, &label, theme::medium(13.5), palette.secondary);
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(value.as_ref())
+                                .font(theme::medium(13.5))
+                                .color(palette.text),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+    }
+    let note = crate::i18n::gettext(
+        locale,
+        "What this device has seen. ZapFast has no access to Muse's own activity log.",
+    );
+    ui.add_space(8.0);
+    Frame::new()
+        .inner_margin(Margin::symmetric(14, 0))
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(note)
+                        .font(theme::regular(13.0))
+                        .color(palette.secondary),
+                )
+                .wrap(),
+            );
+        });
 }
 
 fn actions(app: &mut App, ui: &mut egui::Ui, shown: &Shown, mine: bool, editable: bool) {

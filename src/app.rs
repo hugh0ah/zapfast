@@ -776,6 +776,8 @@ pub struct App {
     pub forward_limit: usize,
     /// The group name being typed in the group info dialog.
     pub group_name_edit: Option<String>,
+    /// The bot alias being typed in the bot menu.
+    pub bot_alias_edit: Option<String>,
     /// The group description being typed in the info panel.
     pub group_description_edit: Option<String>,
     /// The new-contact dialog's "Save to phone" box.
@@ -1742,6 +1744,7 @@ impl App {
             forward_reviewing: false,
             forward_limit: crate::model::FORWARD_LIMIT,
             group_name_edit: None,
+            bot_alias_edit: None,
             group_description_edit: None,
             new_contact_to_phone: true,
             sidebar_visible: true,
@@ -3232,6 +3235,11 @@ impl App {
     /// lookup by id: the chat list asks for every chat's title on every frame
     /// while it searches, and that lookup walks the whole list.
     fn person_name_of(&self, id: &str, hint: Option<&str>, chat: Option<&Chat>) -> String {
+        // A bot's local alias outranks even the saved contact: it is the
+        // name the reader chose for this bot in this client.
+        if let Some(alias) = self.bot_aliases.get(id) {
+            return alias.clone();
+        }
         let contact = self.contacts.get(id);
         let present = |name: Option<&str>| name.filter(|name| !name.is_empty()).map(str::to_owned);
         let saved = present(contact.and_then(|contact| contact.full_name.as_deref()));
@@ -4381,6 +4389,9 @@ impl App {
                 for contact in contacts {
                     self.contacts.insert(contact.id.clone(), contact);
                 }
+            }
+            Event::BotAliases(aliases) => {
+                self.bot_aliases = aliases.into_iter().collect();
             }
             Event::Typing {
                 chat,
@@ -5600,6 +5611,7 @@ impl App {
         self.close_chat_search();
         self.contact_edit = None;
         self.group_name_edit = None;
+        self.bot_alias_edit = None;
         self.group_description_edit = None;
         self.emoji_start = None;
         self.mention_start = None;
@@ -5654,6 +5666,7 @@ impl App {
         self.info_focus = None;
         self.contact_edit = None;
         self.group_name_edit = None;
+        self.bot_alias_edit = None;
         self.group_description_edit = None;
     }
 
@@ -9429,6 +9442,7 @@ impl App {
                 }
                 self.contact_edit = None;
                 self.group_name_edit = None;
+                self.bot_alias_edit = None;
                 self.group_description_edit = None;
                 self.dialog = Some(dialog);
             }
@@ -9457,6 +9471,7 @@ impl App {
                 self.forward_reviewing = false;
                 self.contact_edit = None;
                 self.group_name_edit = None;
+                self.bot_alias_edit = None;
                 self.group_description_edit = None;
                 // A group on its way still opens once WhatsApp makes it.
                 self.new_group = None;
@@ -10044,6 +10059,12 @@ impl App {
             Action::PickProfilePicture => self.backend.send(Command::PickProfilePicture),
             Action::EditGroupName(name) => self.group_name_edit = Some(name),
             Action::CloseGroupName => self.group_name_edit = None,
+            Action::EditBotAlias(alias) => self.bot_alias_edit = Some(alias),
+            Action::CloseBotAlias => self.bot_alias_edit = None,
+            Action::SetBotAlias { chat, alias } => {
+                self.bot_alias_edit = None;
+                self.backend.send(Command::SetBotAlias { chat, alias });
+            }
             Action::EditGroupDescription(text) => self.group_description_edit = Some(text),
             Action::CloseGroupDescription => self.group_description_edit = None,
             Action::SetGroupDescription { chat, description } => {
