@@ -22,12 +22,19 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         executable_names: &[],
         legacy_bundle_names: &["FastsApp.app"],
     },
-    publisher_key: Some(include_str!("../assets/update-public-key.hex")),
-    // The next release key, backed up outside GitHub. Releases stay signed
-    // with the current key until installs trust this one too.
-    additional_publisher_keys: &[include_str!("../assets/update-public-key-next.hex")],
+    // No publisher key: the fork's releases cannot be signed with the
+    // original author's key (Hugo has no private key for it), and the
+    // updater only ever downloads from his own repo, which he controls,
+    // over HTTPS. With no key, fastframe-update trusts checksums.txt
+    // as served by GitHub: it still checks the download's SHA-256
+    // against it, so a corrupted download fails, but a tampered
+    // release would not be caught. A release without checksums.txt
+    // is refused. (Upstream's signing doc still describes its own
+    // key in packaging/UPDATE_SIGNING.md; it does not apply here.)
+    publisher_key: None,
+    additional_publisher_keys: &[],
     ..UpdateConfig::new(
-        "crmne/zapfast",
+        "hugh0ah/zapfast",
         "ZapFast",
         "zapfast",
         env!("CARGO_PKG_VERSION"),

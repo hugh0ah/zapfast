@@ -1,5 +1,12 @@
 # Update signatures
 
+> Fork note (hugh0ah/zapfast): this fork ships with no publisher key
+> (`publisher_key: None` in `src/updates.rs`), because its releases
+> cannot be signed with the original author's key. The updater trusts
+> `checksums.txt` as served by GitHub and still verifies each
+> download's SHA-256 against it; a release without `checksums.txt`
+> is refused. The signing flow below describes upstream only.
+
 ZapFast verifies `checksums.txt.sig`, a raw 64-byte Ed25519 signature over the
 exact bytes of `checksums.txt`, before parsing checksums or downloading a package.
 The trusted 32-byte public key is embedded from `assets/update-public-key.hex`
