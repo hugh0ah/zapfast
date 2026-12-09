@@ -14354,10 +14354,12 @@ impl Worker {
                     audio_keys.as_ref(),
                 )
                 .await;
-                log::debug!(
-                    "sticker send: sound {}",
-                    if audio.is_some() { "attached" } else { "silent" }
-                );
+                let sound = match &audio {
+                    Some((_, _, Some(seconds))) => format!("attached ({seconds}s)"),
+                    Some(_) => "attached (no duration)".to_owned(),
+                    None => "silent".to_owned(),
+                };
+                log::debug!("sticker send: sound {sound}");
                 let prepared = prepare_sticker(&client, bytes, audio).await?;
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
@@ -16443,12 +16445,16 @@ async fn sticker_sound_bytes(
     dir: &Path,
     source: Option<&(String, String, Option<PathBuf>)>,
     keys: Option<&wa::message::AudioMessage>,
-) -> Option<(Vec<u8>, String)> {
+) -> Option<(Vec<u8>, String, Option<u32>)> {
     let (src_chat, src_id, audio_path) = source?;
     let mime = keys
         .and_then(|keys| keys.mimetype.clone())
         .filter(|mime| !mime.is_empty())
         .unwrap_or_else(|| "audio/ogg".to_owned());
+    // The sound's duration, from the original audio message: the
+    // peer discards an audio message without `seconds`, so it rides
+    // along with the bytes instead of being rebuilt as unknown.
+    let seconds = keys.and_then(|keys| keys.seconds);
     let path = match audio_path {
         Some(path) => path.clone(),
         None => {
@@ -16469,15 +16475,16 @@ async fn sticker_sound_bytes(
         }
     };
     let bytes = tokio::fs::read(&path).await.ok()?;
-    Some((bytes, mime))
+    Some((bytes, mime, seconds))
 }
 
 async fn prepare_sticker(
     client: &Client,
     bytes: Vec<u8>,
-    // The sticker's sound as (bytes, mime), when it has one: it goes
-    // out in the `audio_sticker_message` wrapper, as phones send it.
-    audio: Option<(Vec<u8>, String)>,
+    // The sticker's sound as (bytes, mime, seconds), when it has one:
+    // it goes out in the `audio_sticker_message` wrapper, as phones
+    // send it. The duration comes from the original audio message.
+    audio: Option<(Vec<u8>, String, Option<u32>)>,
 ) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
@@ -16510,15 +16517,16 @@ async fn prepare_sticker(
         proto.height = Some(height);
         proto
     };
-    if let Some((audio_bytes, audio_mime)) = audio {
+    if let Some((audio_bytes, audio_mime, audio_seconds)) = audio {
         let audio_upload = client
             .upload(audio_bytes, MediaType::Audio, UploadOptions::default())
             .await
             .map_err(|error| error.to_string())?;
-        let sound_message = audio_message(
-            audio_upload,
-            AudioOptions::default().with_mimetype(audio_mime),
-        );
+        let mut options = AudioOptions::default().with_mimetype(audio_mime);
+        if let Some(seconds) = audio_seconds {
+            options = options.with_duration_seconds(seconds);
+        }
+        let sound_message = audio_message(audio_upload, options);
         if let Some(audio_proto) = sound_message.audio_message.as_option().cloned() {
             sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(
                 Box::new(audio_proto),
