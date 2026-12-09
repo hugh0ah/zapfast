@@ -16451,9 +16451,11 @@ async fn sticker_sound_bytes(
         .and_then(|keys| keys.mimetype.clone())
         .filter(|mime| !mime.is_empty())
         .unwrap_or_else(|| "audio/ogg".to_owned());
-    // The sound's duration, from the original audio message: the
-    // peer discards an audio message without `seconds`, so it rides
-    // along with the bytes instead of being rebuilt as unknown.
+    // The sound's duration, from the original audio message when it
+    // has one: the peer discards an audio message without `seconds`,
+    // so it rides along with the bytes instead of being rebuilt as
+    // unknown. A sticker's own audio message carries none, so the
+    // file is measured below when this is empty.
     let seconds = keys.and_then(|keys| keys.seconds);
     let path = match audio_path {
         Some(path) => path.clone(),
@@ -16475,6 +16477,22 @@ async fn sticker_sound_bytes(
         }
     };
     let bytes = tokio::fs::read(&path).await.ok()?;
+    // The sticker's sound has no duration in its message: the phone
+    // never writes `seconds` there. Measure it from the audio file
+    // instead, so the sent message has one.
+    let seconds = match seconds {
+        Some(seconds) => Some(seconds),
+        None => match crate::voice::opus_duration_seconds(&bytes) {
+            Ok(computed) => {
+                log::debug!("sticker sound duration from audio file: {computed}s");
+                Some(computed)
+            }
+            Err(reason) => {
+                log::debug!("sticker sound duration unknown: {reason}");
+                None
+            }
+        },
+    };
     Some((bytes, mime, seconds))
 }
 
@@ -16483,7 +16501,8 @@ async fn prepare_sticker(
     bytes: Vec<u8>,
     // The sticker's sound as (bytes, mime, seconds), when it has one:
     // it goes out in the `audio_sticker_message` wrapper, as phones
-    // send it. The duration comes from the original audio message.
+    // send it. The duration comes from the original audio message, or
+    // from the audio file when the message has none.
     audio: Option<(Vec<u8>, String, Option<u32>)>,
 ) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({

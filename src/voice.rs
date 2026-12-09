@@ -114,6 +114,53 @@ fn without_stray_first_pages(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(kept)
 }
 
+/// Whole seconds of an OGG/Opus file, from its own headers: the last
+/// page's granule position counts samples at 48 kHz, minus the
+/// encoder lookahead in OpusHead. A sticker's sound carries no
+/// duration in its message, so this is where its `seconds` comes
+/// from. `Err` names why the duration could not be read, so the
+/// caller can say so instead of inventing a number.
+pub fn opus_duration_seconds(bytes: &[u8]) -> Result<u32, &'static str> {
+    if bytes.is_empty() {
+        return Err("not an OGG stream");
+    }
+    let bytes = without_stray_first_pages(bytes);
+    let mut reader = ogg::PacketReader::new(Cursor::new(&bytes[..]));
+    let mut pre_skip: Option<u64> = None;
+    let mut last_granule: u64 = 0;
+    loop {
+        let packet = match reader.read_packet() {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
+            Err(_) => return Err("bad OGG stream"),
+        };
+        if pre_skip.is_none() {
+            let head = packet
+                .data
+                .strip_prefix(b"OpusHead")
+                .ok_or("not an Opus stream")?;
+            if head.len() < 11 {
+                return Err("truncated Opus header");
+            }
+            pre_skip = Some(u64::from(u16::from_le_bytes([head[2], head[3]])));
+        }
+        let granule = packet.absgp_page();
+        if granule != u64::MAX {
+            last_granule = last_granule.max(granule);
+        }
+    }
+    let Some(pre_skip) = pre_skip else {
+        return Err("not an OGG stream");
+    };
+    let samples = last_granule.saturating_sub(pre_skip);
+    if samples == 0 {
+        return Err("no audio packets");
+    }
+    // Whole seconds, rounded to the nearest: a 9.6 s sound is 10 s.
+    let seconds = (samples + u64::from(RATE) / 2) / u64::from(RATE);
+    Ok(seconds.max(1) as u32)
+}
+
 struct Stream {
     decoder: opus::Decoder,
     channels: usize,
@@ -453,6 +500,17 @@ mod tests {
         assert!(decode(&[]).is_err());
     }
 
+    #[test]
+    fn opus_duration_comes_from_the_file() {
+        // Two seconds of silence: the granule counts the samples,
+        // the OpusHead lookahead is not part of the sound.
+        let samples = vec![0.0f32; RATE as usize * 2];
+        let bytes = encode(&samples).expect("encodes");
+        assert_eq!(opus_duration_seconds(&bytes), Ok(2));
+        assert_eq!(opus_duration_seconds(&[]), Err("not an OGG stream"));
+        assert!(opus_duration_seconds(b"not an ogg file at all").is_err());
+    }
+
     /// Decodes the file in `ZAPFAST_OGG_PROBE`:
     /// `ZAPFAST_OGG_PROBE=note.ogg cargo test voice::tests::probe -- --ignored --nocapture`.
     #[test]
@@ -472,6 +530,7 @@ mod tests {
             started.elapsed(),
             &waveform(&samples)[..8]
         );
+        eprintln!("duration: {:?}", opus_duration_seconds(&bytes));
         assert!(!samples.is_empty());
     }
 }
