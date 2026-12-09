@@ -14354,6 +14354,10 @@ impl Worker {
                     audio_keys.as_ref(),
                 )
                 .await;
+                log::debug!(
+                    "sticker send: sound {}",
+                    if audio.is_some() { "attached" } else { "silent" }
+                );
                 let prepared = prepare_sticker(&client, bytes, audio).await?;
                 quoted_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new(), quote).await
             }
@@ -14368,6 +14372,10 @@ impl Worker {
                     });
                 }
                 Err(error) => {
+                    // A failed sticker send otherwise leaves no trace in
+                    // the log: the empty id below only reaches the UI toast,
+                    // so a sticker that never arrives cannot be diagnosed.
+                    log::warn!("could not send the sticker: {error}");
                     let _ = commands.send(Command::Sent {
                         chat,
                         id: String::new(),
