@@ -3,7 +3,7 @@ name: Build Linux binary
 on:
   workflow_dispatch:
   push:
-    branches: [muse-round7]
+    branches: [muse-round7, feat/variant-2-mediaretry-hybrid]
 
 permissions:
   contents: read
